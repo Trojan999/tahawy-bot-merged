@@ -832,6 +832,14 @@ def all_cb(c):
         if len(parts) >= 4:
             action, order_id, wa_id = parts[1], parts[2], parts[3]
             log("wa callback", action, order_id, mask(wa_id))
+            if action == "seen":
+                clear_pending_order(order_id)
+                bot.send_message(ADMIN, f"👀 تمام — وقفت تنبيهات {order_id}. الطلب لسه مستني قرارك.")
+                try:
+                    bot.edit_message_reply_markup(ADMIN, c.message.message_id, reply_markup=None)
+                except Exception:
+                    pass
+                return
             current = order_status(order_id)
             if current in ("ok", "no"):
                 # Already settled: a second press, or a redelivered callback,
@@ -844,6 +852,7 @@ def all_cb(c):
                 return
             if action == "ok":
                 set_order_status(order_id, "ok")
+                clear_pending_order(order_id)
                 send_buttons(wa_id, CONFIRM_TEXT)
                 bot.send_message(ADMIN, f"✅ تم الشحن — {order_id}")
                 # Every order transition redraws the panel, so the pinned panel
@@ -851,6 +860,7 @@ def all_cb(c):
                 send_admin_panel(f"✅ تم تأكيد طلب واتساب — {order_id}")
             elif action == "no":
                 set_order_status(order_id, "no")
+                clear_pending_order(order_id)
                 send_buttons(wa_id, REJECT_TEXT)
                 bot.send_message(ADMIN, f"❌ تم الرفض — {order_id}")
                 send_admin_panel(f"❌ تم رفض طلب واتساب — {order_id}")
@@ -1158,6 +1168,100 @@ seen_lock = threading.Lock()
 counter = {"n": 0}
 counter_lock = threading.Lock()
 wa_orders = {}
+
+
+# ---- repeat alerts for an order nobody has acknowledged -------------------
+# Free version of the paid SMS idea: the same alert again every minute until he
+# presses "شفت", capped, and it carries how long the order has been waiting.
+WA_REMIND_SECONDS = int(os.environ.get("WA_REMIND_SECONDS", "60") or 60)
+WA_REMIND_MAX = int(os.environ.get("WA_REMIND_MAX", "10") or 10)
+
+pending_orders = {}
+pending_lock = threading.Lock()
+
+
+def register_pending_order(order_id, wa_id):
+    with pending_lock:
+        now = time.time()
+        pending_orders[order_id] = {"wa_id": wa_id, "since": now, "last": now,
+                                    "sent": 0, "done": False}
+
+
+def clear_pending_order(order_id):
+    with pending_lock:
+        pending_orders.pop(order_id, None)
+
+
+def order_wait_text(sec):
+    sec = max(0, int(sec))
+    m = sec // 60
+    if m < 1:
+        return "أقل من دقيقة"
+    if m == 1:
+        return "دقيقة"
+    if m < 60:
+        return f"{m} دقيقة"
+    return f"{m // 60} ساعة و {m % 60} دقيقة"
+
+
+def send_order_reminder(order_id, rec, waited, last):
+    info = wa_orders.get(order_id) or {}
+    head = "🔔 آخر تنبيه" if last else "⏰ تنبيه"
+    body = (
+        f"{head} — الطلب {order_id} لسه مستني تأكيدك\n"
+        f"⏱️ فات {order_wait_text(waited)} من أول ما وصل\n"
+        f"🎮 {info.get('pkg') or '-'}\n"
+        f"🔢 ID اللاعب: {info.get('pubg') or '-'}\n\n"
+        "اضغط شفت ✅ لما تشوفه ومش هبعت تاني."
+    )
+    if last:
+        body += "\n(ده آخر تنبيه — مش هبعت تاني)"
+    m = types.InlineKeyboardMarkup()
+    m.add(
+        types.InlineKeyboardButton("👀 شفت ✅", callback_data=f"wa:seen:{order_id}:{rec['wa_id']}"),
+        types.InlineKeyboardButton("✅ نعم تم الشحن", callback_data=f"wa:ok:{order_id}:{rec['wa_id']}"),
+        types.InlineKeyboardButton("❌ رفض", callback_data=f"wa:no:{order_id}:{rec['wa_id']}"),
+    )
+    try:
+        bot.send_message(ADMIN, body, reply_markup=m)
+    except Exception as e:
+        print("order reminder failed", mask_text(e))
+
+
+def tick_reminders(now=None):
+    """One pass: re-alert every order still waiting, then stop when told to."""
+    now = time.time() if now is None else now
+    with pending_lock:
+        items = list(pending_orders.items())
+    for order_id, rec in items:
+        if rec.get("done"):
+            continue
+        if order_status(order_id) in ("ok", "no"):
+            clear_pending_order(order_id)
+            continue
+        if now - rec["last"] < WA_REMIND_SECONDS:
+            continue
+        last = (rec["sent"] + 1) >= WA_REMIND_MAX
+        send_order_reminder(order_id, rec, now - rec["since"], last)
+        with pending_lock:
+            r = pending_orders.get(order_id)
+            if r is not None:
+                r["sent"] += 1
+                r["last"] = now
+                if last:
+                    r["done"] = True
+
+
+def reminder_loop():
+    # threading.Event().wait rather than time.sleep: a test that stubs sleep
+    # must not turn this into a busy loop.
+    tick = threading.Event()
+    while True:
+        tick.wait(10)
+        try:
+            tick_reminders()
+        except Exception as e:
+            print("reminder loop error", mask_text(e))
 wa_orders_lock = threading.Lock()
 
 SUPPORT_LINK = "https://wa.me/201210111960"
@@ -1379,6 +1483,8 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
         if sent is not None and getattr(sent, "message_id", None):
             state["admin_order_ids"].append(sent.message_id)
             save_order_ids()
+        if order_id and wa_id:
+            register_pending_order(order_id, wa_id)
     except Exception as e:
         print("wa order notify failed", mask_text(e))
 
@@ -1924,6 +2030,9 @@ def startup_panel_cleanup():
         set_recovery("cleanup failed: " + status)
 
 threading.Thread(target=startup_panel_cleanup, daemon=True).start()
+
+if os.environ.get("WA_REMINDERS", "1").strip().lower() not in ("0", "false", "no"):
+    threading.Thread(target=reminder_loop, daemon=True).start()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
