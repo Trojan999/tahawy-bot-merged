@@ -250,6 +250,9 @@ def state_payload():
         # Conversations in progress, so a customer who already sent his proof
         # does not fall back to the menu after a restart.
         "wa_sessions": _pack_wa_sessions(),
+        # The order messages the admin chat is holding, so the cleanup that
+        # deletes the oldest ones still works after a restart.
+        "order_msgs": list(state.get("admin_order_ids") or [])[-ORDER_MSGS_PERSIST_MAX:],
     }
 
 
@@ -285,6 +288,13 @@ def apply_state_payload(d):
                     del seen[:250]
         if isinstance(d.get("wa_sessions"), list):
             _unpack_wa_sessions(d["wa_sessions"])
+        if isinstance(d.get("order_msgs"), list):
+            ids = [int(x) for x in d["order_msgs"] if isinstance(x, int) or str(x).isdigit()]
+            merged = list(state.get("admin_order_ids") or [])
+            for mid in ids:
+                if mid not in merged:
+                    merged.append(mid)
+            state["admin_order_ids"] = merged[-100:]
         return True
     except Exception as e:
         print("state payload apply failed", e)
@@ -1129,13 +1139,19 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
                 types.InlineKeyboardButton("✅ نعم تم الشحن", callback_data=f"wa:ok:{order_id}:{wa_id}"),
                 types.InlineKeyboardButton("❌ رفض", callback_data=f"wa:no:{order_id}:{wa_id}"),
             )
+        sent = None
         if photo:
             try:
-                bot.send_photo(ADMIN, photo, caption=text[:1024], reply_markup=markup)
-                return
+                sent = bot.send_photo(ADMIN, photo, caption=text[:1024], reply_markup=markup)
             except Exception as e:
                 print("wa order photo failed", e)
-        bot.send_message(ADMIN, text, reply_markup=markup)
+        if sent is None:
+            sent = bot.send_message(ADMIN, text, reply_markup=markup)
+        # Record the message so the admin chat's own cleanup can delete the
+        # oldest orders later - WhatsApp orders used to be invisible to it.
+        if sent is not None and getattr(sent, "message_id", None):
+            state["admin_order_ids"].append(sent.message_id)
+            save_order_ids()
     except Exception as e:
         print("wa order notify failed", e)
 
@@ -1475,6 +1491,7 @@ RECOVERY_RETRY_WAIT = 5
 # How many recent message ids ride on the panel. The panel is one Telegram
 # message (4096 characters), so this stays small on purpose.
 SEEN_PERSIST_MAX = 20
+ORDER_MSGS_PERSIST_MAX = 40
 
 # Latest recovery outcome, mirrored on /health so a silent thread cannot hide.
 RECOVERY_STATUS = "not started"
