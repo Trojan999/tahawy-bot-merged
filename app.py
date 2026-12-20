@@ -5,6 +5,7 @@ import threading
 from flask import Flask, request
 import os
 import json
+import traceback
 import urllib.request
 from datetime import datetime, timedelta, date
 import zoneinfo
@@ -1006,6 +1007,14 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
+def mask(number):
+    """A phone number as it may appear in a log: last four digits only."""
+    d = "".join(ch for ch in str(number or "") if ch.isdigit())
+    if not d:
+        return "-"
+    return "****" + d[-4:] if len(d) > 4 else "****"
+
+
 def digits(text):
     return (text or "").translate(ARABIC_DIGITS)
 
@@ -1420,9 +1429,26 @@ def process(payload):
                             del seen[:250]
                 try:
                     handle_message(msg)
-                except Exception:
-                    log("handler error")
+                except Exception as e:
+                    # Never leave the customer with silence, and never let a
+                    # failed order attempt vanish without telling the admin.
+                    log("handler error", mask(msg.get("from")), type(e).__name__, str(e)[:160])
                     traceback.print_exc()
+                    wa_id = (msg.get("from") or "").strip()
+                    if wa_id:
+                        try:
+                            send_text(wa_id, "حصلت مشكلة مؤقتة عندنا 🙏\nابعت رسالتك تاني، أو اكتب: قائمة")
+                        except Exception as e2:
+                            log("customer apology failed", mask(wa_id), repr(e2)[:120])
+                        try:
+                            bot.send_message(
+                                ADMIN,
+                                "⚠️ رسالة واتساب فشلت من " + mask(wa_id) + "\n"
+                                + type(e).__name__ + ": " + str(e)[:200] + "\n"
+                                + "العميل اتبعتله اعتذار — لو كان طلب، مش هيوصلك، فخليه يبعته تاني.",
+                            )
+                        except Exception as e3:
+                            log("admin failure notice failed", repr(e3)[:120])
 
 
 
