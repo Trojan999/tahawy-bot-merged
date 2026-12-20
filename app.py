@@ -5,6 +5,7 @@ import threading
 from flask import Flask, request
 import os
 import json
+import re
 import traceback
 import urllib.request
 from datetime import datetime, timedelta, date
@@ -136,7 +137,7 @@ def _cleanup_panels_locked():
         try:
             _call_with_timeout(bot.delete_message, ADMIN, mid)
         except Exception as e:
-            print("panel delete failed", mid, e)
+            print("panel delete failed", mid, mask_text(e, 120))
             kept.append(mid)
     state["panel_ids"] = kept[-PANEL_IDS_MAX:]
     state["panel_msg_id"] = None
@@ -1181,6 +1182,18 @@ def mask(number):
     return "****" + d[-4:] if len(d) > 4 else "****"
 
 
+_PHONE_RUN = re.compile(r"\d{9,15}")
+
+
+def mask_text(text, limit=200):
+    """Anything that goes to a log: phone-shaped runs are masked first.
+
+    Exceptions love to carry a customer's number (a dict key, a URL path), so
+    the sanitiser runs over the message, not just over the number we knew about.
+    """
+    return _PHONE_RUN.sub(lambda m: mask(m.group(0)), str(text or ""))[:limit]
+
+
 def digits(text):
     return (text or "").translate(ARABIC_DIGITS)
 
@@ -1300,7 +1313,7 @@ def get_media(media_id):
             return None, None
         return r2.content, r2.headers.get("Content-Type", "image/jpeg")
     except Exception as e:
-        log("media error", e)
+        log("media error", mask_text(e))
         return None, None
 
 
@@ -1319,7 +1332,7 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
             try:
                 sent = bot.send_photo(ADMIN, photo, caption=text[:1024], reply_markup=markup)
             except Exception as e:
-                print("wa order photo failed", e)
+                print("wa order photo failed", mask_text(e))
         if sent is None:
             sent = bot.send_message(ADMIN, text, reply_markup=markup)
         # Record the message so the admin chat's own cleanup can delete the
@@ -1328,7 +1341,7 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
             state["admin_order_ids"].append(sent.message_id)
             save_order_ids()
     except Exception as e:
-        print("wa order notify failed", e)
+        print("wa order notify failed", mask_text(e))
 
 
 def next_order_id():
@@ -1473,7 +1486,7 @@ def handle_text(wa_id, text, name=""):
                     s["proof"] = proof
                     s["proof_type"] = ctype2 or s.get("proof_type") or "image/jpeg"
             except Exception as e:
-                print("proof refetch failed", repr(e)[:120], flush=True)
+                print("proof refetch failed", mask_text(e, 120), flush=True)
         notify_admin(summary, proof, s.get("proof_type", "image/jpeg"),
                      order_id=order_id, wa_id=wa_id)
         send_admin_panel(f"🆕 طلب واتساب جديد — {order_id}")
@@ -1622,7 +1635,7 @@ def process(payload):
                 except Exception as e:
                     # Never leave the customer with silence, and never let a
                     # failed order attempt vanish without telling the admin.
-                    log("handler error", mask(msg.get("from")), type(e).__name__, str(e)[:160])
+                    log("handler error", mask(msg.get("from")), type(e).__name__, mask_text(e, 160))
                     traceback.print_exc()
                     wa_id = (msg.get("from") or "").strip()
                     if wa_id:
@@ -1634,7 +1647,7 @@ def process(payload):
                             bot.send_message(
                                 ADMIN,
                                 "⚠️ رسالة واتساب فشلت من " + mask(wa_id) + "\n"
-                                + type(e).__name__ + ": " + str(e)[:200] + "\n"
+                                + type(e).__name__ + ": " + mask_text(e) + "\n"
                                 + "العميل اتبعتله اعتذار — لو كان طلب، مش هيوصلك، فخليه يبعته تاني.",
                             )
                         except Exception as e3:
