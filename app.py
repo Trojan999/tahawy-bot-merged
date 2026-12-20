@@ -193,6 +193,9 @@ def state_payload():
         if state.get("maintenance_until")
         else None,
         "skipped": sorted(state.get("skipped") or []),
+        # The order number counter rides along, so a restart cannot hand the
+        # same number to a second order.
+        "order_counter": int(counter.get("n", 0)),
     }
 
 
@@ -216,6 +219,9 @@ def apply_state_payload(d):
         state["maintenance_until"] = datetime.fromisoformat(mu) if mu else None
         if isinstance(d.get("skipped"), list):
             state["skipped"] = set(d["skipped"])
+        if "order_counter" in d:
+            # never move the counter backwards: a stale panel must not reuse a number
+            counter["n"] = max(int(counter.get("n", 0)), int(d["order_counter"]))
         return True
     except Exception as e:
         print("state payload apply failed", e)
