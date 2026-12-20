@@ -1445,7 +1445,9 @@ def parse_test_numbers(raw):
 
 # Numbers exempt from the ID confirmation and the amount check, so the owner
 # can test the bot end to end. Comma-separated, any of the usual spellings.
-WA_TEST_NUMBERS = parse_test_numbers(os.environ.get("WA_TEST_NUMBERS", "201204030139"))
+# Temporarily empty so the owner's own number exercises the name check. Put the
+# default back to 201204030139 when the test is over.
+WA_TEST_NUMBERS = parse_test_numbers(os.environ.get("WA_TEST_NUMBERS", ""))
 
 
 def is_test_number(wa_id):
