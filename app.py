@@ -117,6 +117,11 @@ def _call_with_timeout(fn, *args, timeout=None, **kwargs):
 
 def cleanup_panels():
     """Delete every panel message we still know about, then forget them."""
+    with PANEL_LOCK:
+        return _cleanup_panels_locked()
+
+
+def _cleanup_panels_locked():
     ids = list(state["panel_ids"])
     if state.get("panel_msg_id") and state["panel_msg_id"] not in ids:
         ids.append(state["panel_msg_id"])
@@ -583,7 +588,18 @@ def admin_panel_markup():
     m.add(types.InlineKeyboardButton("🔴 إيقاف البوت نهائي", callback_data="adm_bot_off"))
     return m
 
+PANEL_LOCK = threading.RLock()
+
+
 def send_admin_panel(text_prefix="لوحة تحكم البوت"):
+    # The panel is the state of record and it is written from the Telegram
+    # thread and from Flask request threads. Without this lock two redraws can
+    # delete each other's message and leave two panels, or none.
+    with PANEL_LOCK:
+        return _send_admin_panel_locked(text_prefix)
+
+
+def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت"):
     t = f"{text_prefix}\n\n{admin_status_line()}\n📍 التوقيت: مدينة العلمين" + state_line()
     cleanup_panels()
     try:
@@ -1483,7 +1499,30 @@ def wa_send_closed(wa_id):
     send_buttons(wa_id, body, buttons=[("cmd:support", "🛟 للشكوى والدعم")])
 
 
+SESSION_LOCKS = {}
+SESSION_LOCKS_LOCK = threading.Lock()
+
+
+def _session_guard(wa_id):
+    with SESSION_LOCKS_LOCK:
+        lk = SESSION_LOCKS.get(wa_id)
+        if lk is None:
+            lk = threading.Lock()
+            SESSION_LOCKS[wa_id] = lk
+        return lk
+
+
 def handle_message(msg):
+    """Serialise one customer's messages: two deliveries must not both act on
+    the same step (which would create two orders from one conversation)."""
+    wa_id = (msg.get("from") or "").strip()
+    if not wa_id:
+        return
+    with _session_guard(wa_id):
+        return _handle_message_inner(msg)
+
+
+def _handle_message_inner(msg):
     wa_id = (msg.get("from") or "").strip()
     if not wa_id:
         return
