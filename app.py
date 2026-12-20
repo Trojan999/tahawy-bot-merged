@@ -196,6 +196,9 @@ def state_payload():
         # The order number counter rides along, so a restart cannot hand the
         # same number to a second order.
         "order_counter": int(counter.get("n", 0)),
+        # Recent inbound message ids ride along too, so a message Meta
+        # redelivers around a restart is not processed a second time.
+        "seen": seen[-SEEN_PERSIST_MAX:],
     }
 
 
@@ -222,6 +225,13 @@ def apply_state_payload(d):
         if "order_counter" in d:
             # never move the counter backwards: a stale panel must not reuse a number
             counter["n"] = max(int(counter.get("n", 0)), int(d["order_counter"]))
+        if isinstance(d.get("seen"), list):
+            with seen_lock:
+                for mid in d["seen"]:
+                    if mid and mid not in seen:
+                        seen.append(mid)
+                if len(seen) > 500:
+                    del seen[:250]
         return True
     except Exception as e:
         print("state payload apply failed", e)
@@ -1394,6 +1404,10 @@ else:
 
 RECOVERY_ATTEMPTS = 3
 RECOVERY_RETRY_WAIT = 5
+
+# How many recent message ids ride on the panel. The panel is one Telegram
+# message (4096 characters), so this stays small on purpose.
+SEEN_PERSIST_MAX = 20
 
 # Latest recovery outcome, mirrored on /health so a silent thread cannot hide.
 RECOVERY_STATUS = "not started"
