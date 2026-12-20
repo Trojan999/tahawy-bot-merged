@@ -437,6 +437,9 @@ def send_admin_panel(text_prefix="لوحة تحكم البوت"):
         bot.pin_chat_message(ADMIN, msg.message_id, disable_notification=True)
     except Exception as e:
         print("panel pin failed", e)
+    # One line per redraw, flushed: the panel is the state of record, so a
+    # redraw must be visible from outside the admin chat.
+    print("panel redrawn:", (text_prefix or "").split("\n")[0][:60], "msg", msg.message_id, flush=True)
     return True
 
 def btn(txt, cb):
