@@ -233,6 +233,42 @@ def _unpack_wa_sessions(items):
         print("session restore failed", repr(e)[:120], flush=True)
 
 
+ORDERS_PERSIST_MAX = 20
+orders = {}
+orders_lock = threading.Lock()
+
+
+def _pack_orders():
+    try:
+        with orders_lock:
+            keys = list(orders)[-ORDERS_PERSIST_MAX:]
+            return {k: orders[k].get("status", "open") for k in keys}
+    except Exception as e:
+        print("orders pack failed", repr(e)[:120], flush=True)
+        return {}
+
+
+def _unpack_orders(packed):
+    try:
+        with orders_lock:
+            for oid, status in packed.items():
+                if oid not in orders:
+                    orders[oid] = {"status": status}
+    except Exception as e:
+        print("orders restore failed", repr(e)[:120], flush=True)
+
+
+def order_status(order_id):
+    with orders_lock:
+        return (orders.get(order_id) or {}).get("status")
+
+
+def set_order_status(order_id, status):
+    with orders_lock:
+        rec = orders.setdefault(order_id, {})
+        rec["status"] = status
+
+
 def state_payload():
     return {
         "v": 1,
@@ -254,6 +290,9 @@ def state_payload():
         # The order messages the admin chat is holding, so the cleanup that
         # deletes the oldest ones still works after a restart.
         "order_msgs": list(state.get("admin_order_ids") or [])[-ORDER_MSGS_PERSIST_MAX:],
+        # Order status, so a confirm button cannot fire twice - not even across
+        # a restart.
+        "orders": _pack_orders(),
     }
 
 
@@ -289,6 +328,8 @@ def apply_state_payload(d):
                     del seen[:250]
         if isinstance(d.get("wa_sessions"), list):
             _unpack_wa_sessions(d["wa_sessions"])
+        if isinstance(d.get("orders"), dict):
+            _unpack_orders(d["orders"])
         if isinstance(d.get("order_msgs"), list):
             ids = [int(x) for x in d["order_msgs"] if isinstance(x, int) or str(x).isdigit()]
             merged = list(state.get("admin_order_ids") or [])
@@ -671,14 +712,26 @@ def all_cb(c):
         parts = d.split(":")
         if len(parts) >= 4:
             action, order_id, wa_id = parts[1], parts[2], parts[3]
-            print("wa callback", action, order_id, wa_id)
+            log("wa callback", action, order_id, mask(wa_id))
+            current = order_status(order_id)
+            if current in ("ok", "no"):
+                # Already settled: a second press, or a redelivered callback,
+                # must not congratulate the customer twice.
+                log("wa callback ignored, order already closed", order_id, current)
+                try:
+                    bot.edit_message_reply_markup(ADMIN, c.message.message_id, reply_markup=None)
+                except Exception:
+                    pass
+                return
             if action == "ok":
+                set_order_status(order_id, "ok")
                 send_buttons(wa_id, CONFIRM_TEXT)
                 bot.send_message(ADMIN, f"✅ تم الشحن — {order_id}")
                 # Every order transition redraws the panel, so the pinned panel
                 # never shows a state older than the last action.
                 send_admin_panel(f"✅ تم تأكيد طلب واتساب — {order_id}")
             elif action == "no":
+                set_order_status(order_id, "no")
                 send_buttons(wa_id, REJECT_TEXT)
                 bot.send_message(ADMIN, f"❌ تم الرفض — {order_id}")
                 send_admin_panel(f"❌ تم رفض طلب واتساب — {order_id}")
@@ -1297,6 +1350,7 @@ def handle_text(wa_id, text, name=""):
         )
         with wa_orders_lock:
             wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
+        set_order_status(order_id, "open")
         proof = s.get("proof")
         if proof is None and s.get("proof_media_id"):
             # restored session: the bytes do not ride on the panel, only the id
