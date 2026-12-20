@@ -1386,10 +1386,13 @@ def lookup_player_name(pid):
         try:
             r = requests.post(WA_LOOKUP_URL, json=body, timeout=WA_LOOKUP_TIMEOUT)
             ms = int((time.time() - t0) * 1000)
-            if r.status_code != 200:
-                log("name lookup http", r.status_code, ms)
-            else:
-                d = r.json() or {}
+            # An id that does not exist comes back as HTTP 400 with a JSON body
+            # {"valid":"invalid"}, not as a 200. Read the body on both.
+            if r.status_code in (200, 400):
+                try:
+                    d = r.json() or {}
+                except Exception:
+                    d = {}
                 status = d.get("valid")
                 name = str(d.get("name") or "").strip()
                 if status == "valid" and name:
@@ -1400,7 +1403,9 @@ def lookup_player_name(pid):
                     log("name lookup invalid", ms)
                     _cache_put(pid, "invalid", None)
                     return ("invalid", None)
-                log("name lookup odd shape", ms)
+                log("name lookup odd shape", r.status_code, ms)
+            else:
+                log("name lookup http", r.status_code, ms)
         except Exception as e:
             log("name lookup failed", type(e).__name__)
         if attempt == 1:
