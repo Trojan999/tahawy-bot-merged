@@ -725,7 +725,8 @@ def btn(txt, cb):
     return types.InlineKeyboardButton(txt, callback_data=cb)
 
 
-PANEL_BUTTON = "📋 اللوحة"
+PANEL_BUTTON = "📋 لوحة التحكم"
+PANEL_BUTTON_OLD = "📋 اللوحة"  # retired label: draws nothing, from anyone
 
 
 def admin_reply_keyboard():
@@ -1086,9 +1087,11 @@ def all_cb(c):
 @bot.message_handler(content_types=['text'])
 def txt_h(m):
     uid = m.from_user.id
-    if (m.text or "").strip() == PANEL_BUTTON:
-        # A partner taps this; a customer who sends the same words gets silence.
-        if uid == ADMIN:
+    text_now = (m.text or "").strip()
+    if text_now in (PANEL_BUTTON, PANEL_BUTTON_OLD):
+        # A partner taps the current label; a customer who sends either label
+        # gets silence, and the retired label draws nothing even for the admin.
+        if uid == ADMIN and text_now == PANEL_BUTTON:
             send_admin_panel("لوحة تحكم البوت")
         return
     if uid == ADMIN:
