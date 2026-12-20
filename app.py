@@ -1341,6 +1341,73 @@ def is_test_number(wa_id):
     return bool(n) and n in WA_TEST_NUMBERS
 
 
+# ---- player name lookup ---------------------------------------------------
+# G2Bulk publishes a public checkPlayerId endpoint (no key, 120 calls a minute
+# per IP) that answers {"valid":"valid","name":"..."} or {"valid":"invalid"}.
+# It is a third party we do not control, so anything unexpected is an error and
+# the caller falls back to reading the number back to the customer.
+WA_NAME_LOOKUP = os.environ.get("WA_NAME_LOOKUP", "1").strip().lower() not in ("0", "false", "no")
+WA_LOOKUP_URL = "https://api.g2bulk.com/v1/games/checkPlayerId"
+WA_LOOKUP_TIMEOUT = float(os.environ.get("WA_LOOKUP_TIMEOUT", "3") or 3)
+WA_LOOKUP_TTL = int(os.environ.get("WA_LOOKUP_TTL", "600") or 600)
+
+_name_cache = {}
+_name_cache_lock = threading.Lock()
+
+
+def _cache_get(pid):
+    with _name_cache_lock:
+        rec = _name_cache.get(pid)
+        if rec is None:
+            return None
+        if (time.time() - rec[0]) < WA_LOOKUP_TTL:
+            return rec[1], rec[2]
+        _name_cache.pop(pid, None)
+    return None
+
+
+def _cache_put(pid, status, name):
+    with _name_cache_lock:
+        if len(_name_cache) > 500:
+            for k in list(_name_cache)[:200]:
+                _name_cache.pop(k, None)
+        _name_cache[pid] = (time.time(), status, name)
+
+
+def lookup_player_name(pid):
+    """('valid', name) | ('invalid', None) | ('error', None)."""
+    cached = _cache_get(pid)
+    if cached is not None:
+        return cached
+    body = {"game": "pubgm", "user_id": str(pid)}
+    last = ("error", None)
+    for attempt in (1, 2):
+        t0 = time.time()
+        try:
+            r = requests.post(WA_LOOKUP_URL, json=body, timeout=WA_LOOKUP_TIMEOUT)
+            ms = int((time.time() - t0) * 1000)
+            if r.status_code != 200:
+                log("name lookup http", r.status_code, ms)
+            else:
+                d = r.json() or {}
+                status = d.get("valid")
+                name = str(d.get("name") or "").strip()
+                if status == "valid" and name:
+                    log("name lookup ok", ms)
+                    _cache_put(pid, "valid", name)
+                    return ("valid", name)
+                if status == "invalid":
+                    log("name lookup invalid", ms)
+                    _cache_put(pid, "invalid", None)
+                    return ("invalid", None)
+                log("name lookup odd shape", ms)
+        except Exception as e:
+            log("name lookup failed", type(e).__name__)
+        if attempt == 1:
+            time.sleep(0.4)
+    return last
+
+
 def graph_post(payload):
     r = requests.post(
         f"{GRAPH}/{WA_PHONE_ID}/messages",
@@ -1547,6 +1614,7 @@ def confirm_player_id(wa_id, s, ok):
         send_payment_prompt(wa_id, s)
         return
     s["pubg_pending"] = None
+    s["pending_name"] = None
     s["id_confirmed"] = False
     s["step"] = "player_id"
     send_text(wa_id, "ماشي، اكتب الـ ID تاني بالراحة 👇")
@@ -1609,6 +1677,24 @@ def handle_text(wa_id, text, name=""):
             # Read it back before it reaches the admin: a transposed digit here
             # sends the coins to a stranger.
             s["pubg_pending"] = pid
+            s.pop("pending_name", None)
+            if WA_NAME_LOOKUP:
+                status, game_name = lookup_player_name(pid)
+                if status == "invalid":
+                    # A wrong ID is worth stopping here: it cannot be topped up.
+                    s["pubg_pending"] = None
+                    send_text(wa_id, "الـ ID ده مش موجود في ببجي ❌\nراجعه من البروفايل واكتبه تاني 👇")
+                    return
+                if status == "valid" and game_name:
+                    s["pending_name"] = game_name
+                    s["step"] = "confirm_id"
+                    send_buttons(
+                        wa_id,
+                        "الاسم المسجل على الـ ID ده:\n\n" + game_name
+                        + "\n\nاسمك " + game_name + "؟",
+                        [("idok", "✅ صح"), ("idno", "❌ غلط")],
+                    )
+                    return
             s["step"] = "confirm_id"
             send_buttons(
                 wa_id,
@@ -1682,11 +1768,16 @@ def handle_text(wa_id, text, name=""):
             f"💬 رقم الواتساب: {wa_id}\n"
             f"👤 الاسم: {s.get('name') or '-'}"
         )
+        if s.get("pending_name"):
+            summary += "\n🎮 الاسم في اللعبة: " + str(s["pending_name"])
         if is_test_number(wa_id):
             summary += "\n🧪 طلب تجريبي — رقم المالك: تم تخطي تأكيد الـ ID ومطابقة المبلغ"
         else:
             if WA_CONFIRM_ID:
-                summary += "\n✅ العميل أكّد الـ ID بنفسه" if s.get("id_confirmed") else "\n⚠️ الـ ID مش متأكد من العميل"
+                if s.get("id_confirmed"):
+                    summary += ("\n✅ العميل أكّد الاسم: " + str(s["pending_name"])) if s.get("pending_name") else "\n✅ العميل أكّد الـ ID بنفسه"
+                else:
+                    summary += "\n⚠️ الـ ID مش متأكد من العميل"
             if WA_CHECK_AMOUNT and s.get("amount") is not None:
                 if s.get("amount_ok"):
                     summary += "\n✅ المبلغ مطابق: " + str(s.get("amount")) + " جنيه"
