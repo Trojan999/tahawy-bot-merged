@@ -2087,10 +2087,27 @@ def process(payload):
 # ---------------------------------------------------------------- wa web hooks
 # ---------------------------------------------------------------- web
 
+def rss_mb():
+    """Resident memory of this process, in MB. 0 when it cannot be read."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024.0, 1)
+    except Exception:
+        pass
+    try:
+        import resource
+        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+    except Exception:
+        return 0
+
+
 @app.get("/health")
 def health():
     return {
         "ok": True,
+        "memory_mb": rss_mb(),
         "configured": bool(WA_TOKEN and WA_PHONE_ID),
         "telegram_polling": POLL_TELEGRAM,
         "signature_enforced": bool(WA_APP_SECRET),
