@@ -1225,6 +1225,7 @@ def health():
         "ok": True,
         "configured": bool(WA_TOKEN and WA_PHONE_ID),
         "telegram_polling": POLL_TELEGRAM,
+        "signature_enforced": bool(WA_APP_SECRET),
         "bot_enabled": state.get("bot_enabled"),
         "auto_mode": state.get("auto_mode"),
     }
@@ -1241,14 +1242,16 @@ def verify():
 @app.post("/webhook")
 def webhook():
     raw = request.get_data()
-    if WA_APP_SECRET:
-        header = request.headers.get("X-Hub-Signature-256", "")
-        expected = "sha256=" + hmac.new(WA_APP_SECRET.encode(), raw, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, header):
-            log("bad signature")
-            return "forbidden", 403
-    else:
-        log("WARNING: WA_APP_SECRET not set, signature not verified")
+    if not WA_APP_SECRET:
+        # Fail closed. Without the app secret there is no way to tell Meta from
+        # anyone else, so nothing is accepted. This must never silently pass.
+        log("REJECTED webhook: APP_SECRET is not set, refusing every event")
+        return "app secret not configured", 403
+    header = request.headers.get("X-Hub-Signature-256", "")
+    expected = "sha256=" + hmac.new(WA_APP_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+    if not header or not hmac.compare_digest(expected, header):
+        log("REJECTED webhook: bad or missing signature")
+        return "forbidden", 403
     try:
         payload = request.get_json(force=True, silent=True) or {}
     except Exception:
@@ -1260,6 +1263,11 @@ def webhook():
 
 
 POLL_TELEGRAM = os.environ.get("POLL_TELEGRAM", "1").strip().lower() not in ("0", "false", "no")
+
+if WA_APP_SECRET:
+    print("webhook signatures: ENFORCED (APP_SECRET set)")
+else:
+    print("webhook signatures: APP_SECRET MISSING - every WhatsApp webhook POST will be refused")
 
 if POLL_TELEGRAM:
     threading.Thread(target=run_bot, daemon=True).start()
