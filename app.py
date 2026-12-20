@@ -184,6 +184,54 @@ def load_bot_state():
 STATE_PREFIX = "state:"
 
 
+WA_SESSION_FIELDS = ("step", "name", "pkg", "pubg", "sender", "proof_type",
+                     "proof_media_id", "order_id")
+WA_SESSION_PERSIST_MAX = 3
+WA_SESSION_IDLE_STEPS = ("menu", "done", "closed")
+
+
+def _pack_wa_sessions():
+    """The conversations worth surviving a restart: mid-flow, newest last.
+
+    The transfer screenshot itself is never packed - only its media id, which
+    is enough to fetch it again when the order is created.
+    """
+    out = []
+    try:
+        with wa_state_lock:
+            for wa_id, sess in wa_state.items():
+                if sess.get("step") in WA_SESSION_IDLE_STEPS or not sess.get("step"):
+                    continue
+                item = {"id": wa_id}
+                for f in WA_SESSION_FIELDS:
+                    if sess.get(f) is not None:
+                        item[f] = sess[f]
+                out.append(item)
+    except Exception as e:
+        print("session pack failed", repr(e)[:120], flush=True)
+        return []
+    return out[-WA_SESSION_PERSIST_MAX:]
+
+
+def _unpack_wa_sessions(items):
+    """Restore packed conversations. A live session in this process wins."""
+    try:
+        with wa_state_lock:
+            for item in items:
+                wa_id = item.get("id")
+                if not wa_id:
+                    continue
+                cur = wa_state.get(wa_id)
+                if cur and cur.get("step") not in WA_SESSION_IDLE_STEPS:
+                    continue
+                sess = {f: item[f] for f in WA_SESSION_FIELDS if item.get(f) is not None}
+                if "step" not in sess:
+                    continue
+                wa_state[wa_id] = sess
+    except Exception as e:
+        print("session restore failed", repr(e)[:120], flush=True)
+
+
 def state_payload():
     return {
         "v": 1,
@@ -199,6 +247,9 @@ def state_payload():
         # Recent inbound message ids ride along too, so a message Meta
         # redelivers around a restart is not processed a second time.
         "seen": seen[-SEEN_PERSIST_MAX:],
+        # Conversations in progress, so a customer who already sent his proof
+        # does not fall back to the menu after a restart.
+        "wa_sessions": _pack_wa_sessions(),
     }
 
 
@@ -232,6 +283,8 @@ def apply_state_payload(d):
                         seen.append(mid)
                 if len(seen) > 500:
                     del seen[:250]
+        if isinstance(d.get("wa_sessions"), list):
+            _unpack_wa_sessions(d["wa_sessions"])
         return True
     except Exception as e:
         print("state payload apply failed", e)
@@ -1219,7 +1272,17 @@ def handle_text(wa_id, text, name=""):
         )
         with wa_orders_lock:
             wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
-        notify_admin(summary, s.get("proof"), s.get("proof_type", "image/jpeg"),
+        proof = s.get("proof")
+        if proof is None and s.get("proof_media_id"):
+            # restored session: the bytes do not ride on the panel, only the id
+            try:
+                proof, ctype2 = get_media(s["proof_media_id"])
+                if proof is not None:
+                    s["proof"] = proof
+                    s["proof_type"] = ctype2 or s.get("proof_type") or "image/jpeg"
+            except Exception as e:
+                print("proof refetch failed", repr(e)[:120], flush=True)
+        notify_admin(summary, proof, s.get("proof_type", "image/jpeg"),
                      order_id=order_id, wa_id=wa_id)
         send_admin_panel(f"🆕 طلب واتساب جديد — {order_id}")
         return
@@ -1258,9 +1321,13 @@ def handle_image(wa_id, media_id, mime, name=""):
         send_text(wa_id, "مقدرتش أستلم الصورة 😕\nابعت اسكرين التحويل تاني 👇")
         return
     s["proof"] = body
+    s["proof_media_id"] = media_id
     s["proof_type"] = ctype or mime or "image/jpeg"
     s["step"] = "sender"
     send_text(wa_id, "تمام ✅ وصل الاسكرين\nدلوقتي اكتب الرقم اللي حوّلت منو 📱")
+    # Redraw so this step reaches the panel, which is the only place a restart
+    # can read it back from.
+    send_admin_panel("📸 وصل إثبات تحويل واتساب — في انتظار رقم المُحوِّل")
 
 
 def wa_send_closed(wa_id):
