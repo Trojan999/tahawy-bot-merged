@@ -187,6 +187,10 @@ def save_bot_state():
                     if state.get("maintenance_until")
                     else None,
                     "skipped": sorted(state.get("skipped") or []),
+                    # The order counter lives here as well as on the panel: the
+                    # panel is only redrawn when he acts, so a restart must not
+                    # take its number from a stale panel and reuse an order id.
+                    "order_counter": int(counter.get("n", 0)),
                 },
                 f,
             )
@@ -209,6 +213,14 @@ def load_bot_state():
             state["maintenance_until"] = datetime.fromisoformat(d["maintenance_until"])
         if isinstance(d.get("skipped"), list):
             state["skipped"] = set(d["skipped"])
+        if "order_counter" in d:
+            # The counter itself is defined further down the file; keep the
+            # number here and let it be applied where the counter exists.
+            try:
+                with counter_lock:
+                    counter["n"] = max(int(counter.get("n", 0)), int(d["order_counter"]))
+            except NameError:
+                globals().setdefault("_PENDING_COUNTER", int(d["order_counter"]))
         print("bot state loaded", state["auto_mode"], state["bot_enabled"], state["maintenance_until"])
     except Exception as e:
         print("bot state load failed", e)
@@ -797,7 +809,6 @@ def start(m):
     uid = m.from_user.id
     if uid == ADMIN:
         send_admin_panel("لوحة تحكم البوت")
-        send_admin_keyboard()
         return
     if is_customer_blocked(uid):
         send_closed_to_customer(m.chat.id)
@@ -812,7 +823,6 @@ def admin_cmd(m):
     if m.from_user.id != ADMIN:
         return
     send_admin_panel("لوحة تحكم البوت")
-    send_admin_keyboard()
 
 @bot.message_handler(commands=['order'])
 def order_cmd(m):
@@ -1279,6 +1289,8 @@ seen = []
 seen_lock = threading.Lock()
 counter = {"n": 0}
 counter_lock = threading.Lock()
+if "_PENDING_COUNTER" in globals():
+    counter["n"] = int(globals().pop("_PENDING_COUNTER"))
 wa_orders = {}
 
 
@@ -1678,7 +1690,11 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
 def next_order_id():
     with counter_lock:
         counter["n"] += 1
-        return f"WA-{counter['n']:04d}"
+        n = counter["n"]
+    # Written through immediately: an order id handed out but lost in a crash
+    # would come back around and collide with the one already in his chat.
+    save_bot_state()
+    return f"WA-{n:04d}"
 
 
 # ---------------------------------------------------------------- conversation
@@ -1919,7 +1935,9 @@ def handle_text(wa_id, text, name=""):
                 print("proof refetch failed", mask_text(e, 120), flush=True)
         notify_admin(summary, proof, s.get("proof_type", "image/jpeg"),
                      order_id=order_id, wa_id=wa_id)
-        send_admin_panel(f"🆕 طلب واتساب جديد — {order_id}")
+        # No panel redraw here on purpose: a redraw would land under the order and
+        # push it up the chat, which is how he misses one. The panel redraws when
+        # he acts, or at the next order transition.
         return
 
     if s["step"] == "support":
@@ -1931,7 +1949,7 @@ def handle_text(wa_id, text, name=""):
             f"👤 الاسم: {s.get('name') or '-'}\n\n"
             f"{t[:900]}"
         )
-        send_admin_panel("🛟 شكوى واتساب جديدة")
+        # No redraw after the complaint for the same reason: it would bury it.
         return
 
     if s["step"] == "done":
@@ -2266,7 +2284,6 @@ def startup_panel_cleanup():
         drawn = send_admin_panel("لوحة تحكم البوت — بعد إعادة التشغيل")
         rlog("startup panel redraw:", "ok" if drawn else "failed")
         rlog("startup command menu:", "ok" if register_commands() else "failed")
-        rlog("startup admin keyboard:", "ok" if send_admin_keyboard() else "failed")
         set_recovery("done: " + status + ("" if drawn else " (redraw failed)"))
     except Exception as e:
         rlog("startup panel redraw failed:", repr(e)[:200])
