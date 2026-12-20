@@ -154,6 +154,71 @@ def load_bot_state():
         print("bot state load failed", e)
 
 
+STATE_PREFIX = "state:"
+
+
+def state_payload():
+    return {
+        "v": 1,
+        "auto_mode": bool(state.get("auto_mode", True)),
+        "bot_enabled": bool(state.get("bot_enabled", True)),
+        "maintenance_until": state["maintenance_until"].isoformat()
+        if state.get("maintenance_until")
+        else None,
+        "skipped": sorted(state.get("skipped") or []),
+    }
+
+
+def state_line():
+    """Machine-readable line carried inside the pinned panel message.
+
+    Telegram bots cannot read chat history, so after a restart the only message
+    the bot can still find is the pinned one. The panel holds the pin, so the
+    state rides on it as this single JSON line - never parsed from the wording.
+    """
+    return "\n\n" + STATE_PREFIX + " " + json.dumps(state_payload(), ensure_ascii=False)
+
+
+def apply_state_payload(d):
+    try:
+        if "auto_mode" in d:
+            state["auto_mode"] = bool(d["auto_mode"])
+        if "bot_enabled" in d:
+            state["bot_enabled"] = bool(d["bot_enabled"])
+        mu = d.get("maintenance_until")
+        state["maintenance_until"] = datetime.fromisoformat(mu) if mu else None
+        if isinstance(d.get("skipped"), list):
+            state["skipped"] = set(d["skipped"])
+        return True
+    except Exception as e:
+        print("state payload apply failed", e)
+        return False
+
+
+def load_state_from_panel():
+    """Recover the switches from the pinned panel after a restart."""
+    try:
+        chat = bot.get_chat(ADMIN)
+        pinned = getattr(chat, "pinned_message", None)
+        text = getattr(pinned, "text", None) or getattr(pinned, "caption", None) or ""
+    except Exception as e:
+        print("state recovery: no pinned message", e)
+        return False
+    for line in text.split("\n"):
+        line = line.strip()
+        if line.startswith(STATE_PREFIX):
+            raw = line[len(STATE_PREFIX):].strip()
+            try:
+                ok = apply_state_payload(json.loads(raw))
+                print("state recovered from panel:", ok, state["auto_mode"], state["bot_enabled"], state["maintenance_until"])
+                return ok
+            except Exception as e:
+                print("state recovery parse failed", e)
+                return False
+    print("state recovery: pinned message carries no state line")
+    return False
+
+
 load_bot_state()
 
 
@@ -323,7 +388,7 @@ def admin_panel_markup():
     return m
 
 def send_admin_panel(text_prefix="لوحة تحكم البوت"):
-    t = f"{text_prefix}\n\n{admin_status_line()}\n📍 التوقيت: مدينة العلمين\n"
+    t = f"{text_prefix}\n\n{admin_status_line()}\n📍 التوقيت: مدينة العلمين" + state_line()
     cleanup_panels()
     try:
         msg = bot.send_message(ADMIN, t, reply_markup=admin_panel_markup())
@@ -1279,6 +1344,10 @@ def startup_panel_cleanup():
     if not POLL_TELEGRAM:
         print("startup panel cleanup skipped: not the polling instance")
         return
+    try:
+        load_state_from_panel()   # Telegram is the source of record
+    except Exception as e:
+        print("startup state recovery failed", e)
     try:
         cleanup_panels()
         print("startup panel cleanup done")
