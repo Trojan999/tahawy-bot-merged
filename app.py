@@ -122,25 +122,50 @@ def cleanup_panels():
         return _cleanup_panels_locked()
 
 
-def _cleanup_panels_locked():
+def _panel_ids_snapshot():
+    """Every panel message we know about: the ones we sent and the pinned one."""
     ids = list(state["panel_ids"])
     if state.get("panel_msg_id") and state["panel_msg_id"] not in ids:
         ids.append(state["panel_msg_id"])
     try:
         chat = _call_with_timeout(bot.get_chat, ADMIN)
-        if chat.pinned_message and chat.pinned_message.message_id not in ids:
-            ids.append(chat.pinned_message.message_id)
+        pinned = getattr(chat, "pinned_message", None)
+        if pinned and getattr(pinned, "message_id", None) not in ids:
+            ids.append(pinned.message_id)
     except Exception as e:
-        print("panel cleanup get_chat failed", e)
+        print("panel cleanup get_chat failed", mask_text(e, 120))
+    return ids
+
+
+def _pinned_message_id():
+    try:
+        chat = _call_with_timeout(bot.get_chat, ADMIN)
+        pinned = getattr(chat, "pinned_message", None)
+        return getattr(pinned, "message_id", None) if pinned else None
+    except Exception as e:
+        print("panel pin lookup failed", mask_text(e, 120))
+        return None
+
+
+def _cleanup_panels_locked(keep_pinned=True):
+    """Delete the stray panels. The pinned one is the state of record: keep it.
+
+    Deleting it here is what left the admin chat with no panel at all after a
+    boot, and with it went the state line the next boot needed.
+    """
+    pinned = _pinned_message_id() if keep_pinned else None
     kept = []
-    for mid in ids:
+    for mid in _panel_ids_snapshot():
+        if pinned is not None and mid == pinned:
+            kept.append(mid)
+            continue
         try:
             _call_with_timeout(bot.delete_message, ADMIN, mid)
         except Exception as e:
             print("panel delete failed", mid, mask_text(e, 120))
             kept.append(mid)
     state["panel_ids"] = kept[-PANEL_IDS_MAX:]
-    state["panel_msg_id"] = None
+    state["panel_msg_id"] = pinned if pinned in kept else None
     save_panel_ids()
 
 load_order_ids()
@@ -624,6 +649,9 @@ def _compose_panel(text_prefix, level):
 
 
 def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت"):
+    # Snapshot before the send: the old panels are deleted only after the new
+    # one exists and is pinned, so a failed send can never leave none behind.
+    old_ids = _panel_ids_snapshot()
     cleanup_panels()
     text = None
     for level in (0, 1, 2, 3):
@@ -650,6 +678,16 @@ def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت"):
         bot.pin_chat_message(ADMIN, msg.message_id, disable_notification=True)
     except Exception as e:
         print("panel pin failed", e)
+    for mid in old_ids:
+        if mid == msg.message_id:
+            continue
+        try:
+            _call_with_timeout(bot.delete_message, ADMIN, mid)
+        except Exception as e:
+            print("old panel delete failed", mid, mask_text(e, 120))
+    state["panel_ids"] = [msg.message_id]
+    state["panel_msg_id"] = msg.message_id
+    save_panel_ids()
     # One line per redraw, flushed: the panel is the state of record, so a
     # redraw must be visible from outside the admin chat.
     print("panel redrawn:", (text_prefix or "").split("\n")[0][:60], "msg", msg.message_id, flush=True)
@@ -657,6 +695,41 @@ def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت"):
 
 def btn(txt, cb):
     return types.InlineKeyboardButton(txt, callback_data=cb)
+
+
+PANEL_BUTTON = "📋 اللوحة"
+
+
+def admin_reply_keyboard():
+    """The panel button the partners can tap. Admin chat only, never a customer."""
+    try:
+        kb = types.ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
+    except TypeError:
+        kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.add(types.KeyboardButton(PANEL_BUTTON))
+    return kb
+
+
+def send_admin_keyboard():
+    try:
+        bot.send_message(ADMIN, "📋 زر اللوحة تحت في أي وقت", reply_markup=admin_reply_keyboard())
+        return True
+    except Exception as e:
+        print("admin keyboard failed", mask_text(e, 120))
+        return False
+
+
+def register_commands():
+    """Put /panel and /admin in Telegram's own command menu."""
+    try:
+        bot.set_my_commands([
+            types.BotCommand("panel", "لوحة التحكم"),
+            types.BotCommand("admin", "لوحة التحكم"),
+        ])
+        return True
+    except Exception as e:
+        print("setMyCommands failed", mask_text(e, 120))
+        return False
 
 def show_pkgs(cid):
     m = types.InlineKeyboardMarkup()
@@ -695,6 +768,7 @@ def start(m):
     uid = m.from_user.id
     if uid == ADMIN:
         send_admin_panel("لوحة تحكم البوت")
+        send_admin_keyboard()
         return
     if is_customer_blocked(uid):
         send_closed_to_customer(m.chat.id)
@@ -709,6 +783,7 @@ def admin_cmd(m):
     if m.from_user.id != ADMIN:
         return
     send_admin_panel("لوحة تحكم البوت")
+    send_admin_keyboard()
 
 @bot.message_handler(commands=['order'])
 def order_cmd(m):
@@ -983,6 +1058,11 @@ def all_cb(c):
 @bot.message_handler(content_types=['text'])
 def txt_h(m):
     uid = m.from_user.id
+    if (m.text or "").strip() == PANEL_BUTTON:
+        # A partner taps this; a customer who sends the same words gets silence.
+        if uid == ADMIN:
+            send_admin_panel("لوحة تحكم البوت")
+        return
     if uid == ADMIN:
         if uid in data and data[uid].get("step") == "admin_reply":
             u2 = data[uid].get("reply_to")
@@ -1125,6 +1205,7 @@ def send_admin(uid):
     send_admin_panel("لوحة تحكم البوت")
 
 def run_bot():
+    register_commands()
     while True:
         try:
             bot.infinity_polling()
@@ -2120,10 +2201,26 @@ def startup_panel_cleanup():
     try:
         cleanup_panels()
         rlog("startup panel cleanup done")
-        set_recovery("done: " + status)
     except Exception as e:
         rlog("startup panel cleanup failed:", repr(e)[:200])
         set_recovery("cleanup failed: " + status)
+        return
+    # A boot must leave a panel behind: it is the only durable state, and the
+    # cleanup above used to leave the chat with none until something happened.
+    # Skip it when recovery errored, so an unread panel is never overwritten.
+    if status == "error":
+        rlog("startup panel redraw skipped: the old panel could not be read")
+        set_recovery("done: " + status)
+        return
+    try:
+        drawn = send_admin_panel("لوحة تحكم البوت — بعد إعادة التشغيل")
+        rlog("startup panel redraw:", "ok" if drawn else "failed")
+        rlog("startup command menu:", "ok" if register_commands() else "failed")
+        rlog("startup admin keyboard:", "ok" if send_admin_keyboard() else "failed")
+        set_recovery("done: " + status + ("" if drawn else " (redraw failed)"))
+    except Exception as e:
+        rlog("startup panel redraw failed:", repr(e)[:200])
+        set_recovery("done: " + status + " (redraw failed)")
 
 threading.Thread(target=startup_panel_cleanup, daemon=True).start()
 
