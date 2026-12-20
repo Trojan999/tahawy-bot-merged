@@ -4,6 +4,7 @@ import time
 import threading
 from flask import Flask, request
 import os
+import html
 import json
 import re
 import traceback
@@ -377,14 +378,19 @@ def state_payload(level=0):
     }
 
 
-def state_line(level=0):
+def state_line(level=0, spoiler=False):
     """Machine-readable line carried inside the pinned panel message.
 
     Telegram bots cannot read chat history, so after a restart the only message
     the bot can still find is the pinned one. The panel holds the pin, so the
     state rides on it as this single JSON line - never parsed from the wording.
     """
-    return "\n\n" + STATE_PREFIX + " " + json.dumps(state_payload(level), ensure_ascii=False)
+    raw = STATE_PREFIX + " " + json.dumps(state_payload(level), ensure_ascii=False)
+    if spoiler:
+        # Hidden until tapped: the line has to stay in the message because it is
+        # the state of record, but it should not be in his face.
+        return "\n\n" + '<span class="tg-spoiler">' + html.escape(raw, quote=False) + "</span>"
+    return "\n\n" + raw
 
 
 def apply_state_payload(d):
@@ -645,7 +651,9 @@ PANEL_MAX = 3800  # Telegram's hard limit is 4096; leave room for the markup
 
 
 def _compose_panel(text_prefix, level):
-    return f"{text_prefix}\n\n{admin_status_line()}\n📍 التوقيت: مدينة العلمين" + state_line(level)
+    # El Alamein, not Cairo: he lives there and his prayer pause follows it.
+    head = f"{text_prefix}\n\n{admin_status_line()}\n📍 التوقيت: مدينة العلمين"
+    return html.escape(head, quote=False) + state_line(level, spoiler=True)
 
 
 def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت"):
@@ -664,7 +672,7 @@ def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت"):
         text = state_line(3)
         log("panel over budget, sending state only", len(text))
     try:
-        msg = bot.send_message(ADMIN, text, reply_markup=admin_panel_markup())
+        msg = bot.send_message(ADMIN, text, reply_markup=admin_panel_markup(), parse_mode="HTML")
     except Exception as e:
         print("panel send failed", e)
         try:
