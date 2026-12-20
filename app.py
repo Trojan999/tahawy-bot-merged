@@ -1577,7 +1577,24 @@ def _handle_message_inner(msg):
     # one state for both channels: the panel's maintenance / prayer / off switches
     try:
         if is_customer_blocked(wa_id):
-            wa_send_closed(wa_id)
+            # A customer in the middle of an order keeps his place: he is told
+            # where he stopped, and the session is left exactly as it is.
+            sess = wa_state.get(wa_id) or {}
+            step = sess.get("step")
+            if step and step not in WA_SESSION_IDLE_STEPS:
+                hint = {
+                    "player_id": "كنت بتكتب ID اللاعب",
+                    "proof": "كنت هتبعت اسكرين التحويل",
+                    "sender": "كنت هتكتب رقم المحوّل",
+                }.get(step, "كنت في نص الطلب")
+                send_text(
+                    wa_id,
+                    customer_closed_text()
+                    + "\n\n📌 طلبك محفوظ عندنا — " + hint + ".\n"
+                    "لما نفتح، كمّل من نفس الخطوة، مش محتاج تبدأ من الأول 🙏",
+                )
+            else:
+                wa_send_closed(wa_id)
             return
     except Exception as e:
         print("wa closure check failed", e)
