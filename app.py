@@ -87,13 +87,40 @@ def remember_panel_id(mid):
     state["panel_msg_id"] = mid
     save_panel_ids()
 
+# Telegram calls at recovery time get a hard wall-clock bound. The bot library's
+# own socket timeouts do not bound the whole call, and a call that never returns
+# parks this thread forever while everything else looks healthy.
+TELEGRAM_CALL_TIMEOUT = 20
+
+
+def _call_with_timeout(fn, *args, timeout=None, **kwargs):
+    """Run a Telegram call, giving up after `timeout` seconds (default: the constant)."""
+    limit = TELEGRAM_CALL_TIMEOUT if timeout is None else timeout
+    box = {}
+
+    def runner():
+        try:
+            box["result"] = fn(*args, **kwargs)
+        except Exception as e:  # noqa: BLE001 - reported to the caller below
+            box["error"] = e
+
+    worker = threading.Thread(target=runner, daemon=True)
+    worker.start()
+    worker.join(limit)
+    if worker.is_alive():
+        raise TimeoutError("telegram call did not return within %ss" % limit)
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
 def cleanup_panels():
     """Delete every panel message we still know about, then forget them."""
     ids = list(state["panel_ids"])
     if state.get("panel_msg_id") and state["panel_msg_id"] not in ids:
         ids.append(state["panel_msg_id"])
     try:
-        chat = bot.get_chat(ADMIN)
+        chat = _call_with_timeout(bot.get_chat, ADMIN)
         if chat.pinned_message and chat.pinned_message.message_id not in ids:
             ids.append(chat.pinned_message.message_id)
     except Exception as e:
@@ -101,7 +128,7 @@ def cleanup_panels():
     kept = []
     for mid in ids:
         try:
-            bot.delete_message(ADMIN, mid)
+            _call_with_timeout(bot.delete_message, ADMIN, mid)
         except Exception as e:
             print("panel delete failed", mid, e)
             kept.append(mid)
@@ -196,27 +223,37 @@ def apply_state_payload(d):
 
 
 def load_state_from_panel():
-    """Recover the switches from the pinned panel after a restart."""
+    """Recover the switches from the pinned panel after a restart.
+
+    Returns one of:
+      "recovered"     - the state line was read and applied
+      "no_pin"        - the admin chat has no pinned message (nothing to read)
+      "no_state_line" - a pinned message exists but carries no state line
+      "error"         - the Telegram call itself failed (worth retrying)
+    """
     try:
-        chat = bot.get_chat(ADMIN)
+        chat = _call_with_timeout(bot.get_chat, ADMIN)
         pinned = getattr(chat, "pinned_message", None)
         text = getattr(pinned, "text", None) or getattr(pinned, "caption", None) or ""
     except Exception as e:
-        print("state recovery: no pinned message", e)
-        return False
+        print("state recovery: telegram call failed:", repr(e)[:200])
+        return "error"
+    if not pinned:
+        print("state recovery: admin chat has no pinned message")
+        return "no_pin"
     for line in text.split("\n"):
         line = line.strip()
         if line.startswith(STATE_PREFIX):
             raw = line[len(STATE_PREFIX):].strip()
             try:
                 ok = apply_state_payload(json.loads(raw))
-                print("state recovered from panel:", ok, state["auto_mode"], state["bot_enabled"], state["maintenance_until"])
-                return ok
             except Exception as e:
-                print("state recovery parse failed", e)
-                return False
+                print("state recovery parse failed:", repr(e)[:200])
+                return "no_state_line"
+            print("state recovered from panel:", ok, state["auto_mode"], state["bot_enabled"], state["maintenance_until"])
+            return "recovered"
     print("state recovery: pinned message carries no state line")
-    return False
+    return "no_state_line"
 
 
 load_bot_state()
@@ -1339,20 +1376,44 @@ if POLL_TELEGRAM:
 else:
     print("POLL_TELEGRAM=0 - telegram polling disabled for this instance")
 
+RECOVERY_ATTEMPTS = 3
+RECOVERY_RETRY_WAIT = 5
+
+
 def startup_panel_cleanup():
+    print("startup recovery thread started")
     time.sleep(5)
     if not POLL_TELEGRAM:
         print("startup panel cleanup skipped: not the polling instance")
         return
-    try:
-        load_state_from_panel()   # Telegram is the source of record
-    except Exception as e:
-        print("startup state recovery failed", e)
+    # Telegram is the source of record. Retry only when the call itself failed;
+    # a definitive answer (no pin, no state line) is reported and not retried.
+    status = "error"
+    for attempt in range(1, RECOVERY_ATTEMPTS + 1):
+        print("startup state recovery attempt", str(attempt) + "/" + str(RECOVERY_ATTEMPTS))
+        try:
+            status = load_state_from_panel()
+        except Exception as e:
+            print("startup state recovery crashed:", repr(e)[:200])
+            status = "error"
+        if status != "error":
+            break
+        if attempt < RECOVERY_ATTEMPTS:
+            time.sleep(RECOVERY_RETRY_WAIT)
+    if status == "recovered":
+        print("startup state recovery: OK - panel state applied")
+    elif status == "no_pin":
+        print("startup state recovery: no pinned panel yet - running on defaults, nothing was overwritten")
+    elif status == "no_state_line":
+        print("startup state recovery: pinned panel has no state line yet - running on defaults until the first panel redraw")
+    else:
+        print("startup state recovery GAVE UP after", RECOVERY_ATTEMPTS,
+              "attempts - running on defaults; the pinned panel was NOT read and the next panel redraw will overwrite its state line")
     try:
         cleanup_panels()
         print("startup panel cleanup done")
     except Exception as e:
-        print("startup panel cleanup failed", e)
+        print("startup panel cleanup failed:", repr(e)[:200])
 
 threading.Thread(target=startup_panel_cleanup, daemon=True).start()
 
