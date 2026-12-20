@@ -192,7 +192,8 @@ STATE_PREFIX = "state:"
 
 
 WA_SESSION_FIELDS = ("step", "name", "pkg", "pubg", "pubg_pending", "id_confirmed",
-                     "sender", "proof_type", "proof_media_id", "order_id")
+                     "amount", "amount_ok", "sender", "proof_type", "proof_media_id",
+                     "order_id")
 WA_SESSION_PERSIST_MAX = 3
 WA_SESSION_IDLE_STEPS = ("menu", "done", "closed")
 
@@ -532,6 +533,7 @@ def fmt_left(sec):
     return f"{m:02d}:{s:02d} دقيقة"
 
 WA_CONFIRM_ID = os.environ.get("WA_CONFIRM_ID", "1").strip().lower() not in ("0", "false", "no")
+WA_CHECK_AMOUNT = os.environ.get("WA_CHECK_AMOUNT", "1").strip().lower() not in ("0", "false", "no")
 
 
 def customer_closed_text():
@@ -1496,6 +1498,21 @@ def handle_text(wa_id, text, name=""):
         )
         return
 
+    if s["step"] == "amount":
+        amount = digits(t).replace(" ", "")
+        if not amount.isdigit() or not (1 <= int(amount) <= 100000):
+            send_text(wa_id, "اكتب المبلغ بالأرقام بس (مثال: 40) 👇")
+            return
+        s["amount"] = int(amount)
+        price = PRICE.get(s.get("pkg"))
+        s["amount_ok"] = (price is not None and int(amount) == int(price))
+        s["step"] = "sender"
+        if s["amount_ok"]:
+            send_text(wa_id, "تمام ✅ المبلغ مطابق. اكتب رقم الموبايل اللي حوّلت منو 📱")
+        else:
+            send_text(wa_id, "وصل ✅ هنراجع المبلغ. اكتب رقم الموبايل اللي حوّلت منو 📱")
+        return
+
     if s["step"] == "proof":
         send_text(wa_id, "مستني اسكرين التحويل 📸\nابعت صورة التحويل هنا 👇")
         return
@@ -1526,9 +1543,16 @@ def handle_text(wa_id, text, name=""):
         )
         if WA_CONFIRM_ID:
             summary += "\n✅ العميل أكّد الـ ID بنفسه" if s.get("id_confirmed") else "\n⚠️ الـ ID مش متأكد من العميل"
+        if WA_CHECK_AMOUNT and s.get("amount") is not None:
+            if s.get("amount_ok"):
+                summary += "\n✅ المبلغ مطابق: " + str(s.get("amount")) + " جنيه"
+            else:
+                summary += ("\n🚩 المبلغ مش مطابق — حوّل " + str(s.get("amount"))
+                            + "، السعر " + str(PRICE.get(s.get("pkg"))) + " جنيه")
         with wa_orders_lock:
             wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
-        record_order(order_id, s["pkg"], s["pubg"], wa_id, PRICE[s["pkg"]])
+        paid = s.get("amount") if s.get("amount") is not None else PRICE[s["pkg"]]
+        record_order(order_id, s["pkg"], s["pubg"], wa_id, paid)
         proof = s.get("proof")
         if proof is None and s.get("proof_media_id"):
             # restored session: the bytes do not ride on the panel, only the id
@@ -1580,8 +1604,16 @@ def handle_image(wa_id, media_id, mime, name=""):
     s["proof"] = body
     s["proof_media_id"] = media_id
     s["proof_type"] = ctype or mime or "image/jpeg"
-    s["step"] = "sender"
-    send_text(wa_id, "تمام ✅ وصل الاسكرين\nدلوقتي اكتب الرقم اللي حوّلت منو 📱")
+    if WA_CHECK_AMOUNT:
+        s["step"] = "amount"
+        send_text(
+            wa_id,
+            "تمام ✅ وصل الاسكرين\n\nكام المبلغ اللي حوّلته؟ اكتب الرقم بالجنيه (مثال: "
+            + str(PRICE.get(s.get("pkg"), "")) + ")",
+        )
+    else:
+        s["step"] = "sender"
+        send_text(wa_id, "تمام ✅ وصل الاسكرين\nدلوقتي اكتب الرقم اللي حوّلت منو 📱")
     # Redraw so this step reaches the panel, which is the only place a restart
     # can read it back from.
     send_admin_panel("📸 وصل إثبات تحويل واتساب — في انتظار رقم المُحوِّل")
