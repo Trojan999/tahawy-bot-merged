@@ -191,8 +191,8 @@ def load_bot_state():
 STATE_PREFIX = "state:"
 
 
-WA_SESSION_FIELDS = ("step", "name", "pkg", "pubg", "sender", "proof_type",
-                     "proof_media_id", "order_id")
+WA_SESSION_FIELDS = ("step", "name", "pkg", "pubg", "pubg_pending", "id_confirmed",
+                     "sender", "proof_type", "proof_media_id", "order_id")
 WA_SESSION_PERSIST_MAX = 3
 WA_SESSION_IDLE_STEPS = ("menu", "done", "closed")
 
@@ -530,6 +530,9 @@ def fmt_left(sec):
     if h > 0:
         return f"{h} ساعة و {m:02d} دقيقة"
     return f"{m:02d}:{s:02d} دقيقة"
+
+WA_CONFIRM_ID = os.environ.get("WA_CONFIRM_ID", "1").strip().lower() not in ("0", "false", "no")
+
 
 def customer_closed_text():
     closed, reason, left, prayer = get_closure_status()
@@ -1384,6 +1387,29 @@ def parse_package(text):
     return None
 
 
+def send_payment_prompt(wa_id, s):
+    send_text(
+        wa_id,
+        f"💸 حوّل {PRICE[s['pkg']]} جنيه على محفظة فودافون كاش:\n{WA_WALLET}\n\n"
+        "ابعت اسكرين التحويل هنا 👇",
+    )
+
+
+def confirm_player_id(wa_id, s, ok):
+    if ok:
+        s["pubg"] = s.get("pubg_pending") or ""
+        s["pubg_pending"] = None
+        s["id_confirmed"] = True
+        s["step"] = "proof"
+        send_text(wa_id, "تمام ✅ اتأكدنا من الـ ID: " + " ".join(str(s["pubg"])))
+        send_payment_prompt(wa_id, s)
+        return
+    s["pubg_pending"] = None
+    s["id_confirmed"] = False
+    s["step"] = "player_id"
+    send_text(wa_id, "ماشي، اكتب الـ ID تاني بالراحة 👇")
+
+
 def choose_package(wa_id, pkg, name=""):
     s = get_session(wa_id, name)
     s["pkg"] = pkg
@@ -1437,12 +1463,36 @@ def handle_text(wa_id, text, name=""):
         if not pid.isdigit() or not (6 <= len(pid) <= 15):
             send_text(wa_id, "الـ ID لازم يكون أرقام بس (من 6 لـ 15 رقم).\nاكتبه تاني 👇")
             return
+        if WA_CONFIRM_ID:
+            # Read it back before it reaches the admin: a transposed digit here
+            # sends the coins to a stranger.
+            s["pubg_pending"] = pid
+            s["step"] = "confirm_id"
+            send_buttons(
+                wa_id,
+                "الـ ID اللي هتشحن عليه:\n\n"
+                + " ".join(pid)
+                + "\n\nراجعه كويس — لو فيه رقم غلط الشحن هيروح لحساب تاني.",
+                [("idok", "✅ صح"), ("idno", "❌ غلط")],
+            )
+            return
         s["pubg"] = pid
         s["step"] = "proof"
-        send_text(
+        send_payment_prompt(wa_id, s)
+        return
+
+    if s["step"] == "confirm_id":
+        answer = low.replace(" ", "")
+        if answer in ("idok", "1", "صح", "✅صح", "نعم", "ايوه", "أيوه", "yes", "y"):
+            confirm_player_id(wa_id, s, True)
+            return
+        if answer in ("idno", "2", "غلط", "❌غلط", "لا", "لأ", "no", "n"):
+            confirm_player_id(wa_id, s, False)
+            return
+        send_buttons(
             wa_id,
-            f"💸 حوّل {PRICE[s['pkg']]} جنيه على محفظة فودافون كاش:\n{WA_WALLET}\n\n"
-            "ابعت اسكرين التحويل هنا 👇",
+            "راجع الـ ID: " + " ".join(str(s.get("pubg_pending") or "")) + "\nصح ولا غلط؟",
+            [("idok", "✅ صح"), ("idno", "❌ غلط")],
         )
         return
 
@@ -1474,6 +1524,8 @@ def handle_text(wa_id, text, name=""):
             f"💬 رقم الواتساب: {wa_id}\n"
             f"👤 الاسم: {s.get('name') or '-'}"
         )
+        if WA_CONFIRM_ID:
+            summary += "\n✅ العميل أكّد الـ ID بنفسه" if s.get("id_confirmed") else "\n⚠️ الـ ID مش متأكد من العميل"
         with wa_orders_lock:
             wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
         record_order(order_id, s["pkg"], s["pubg"], wa_id, PRICE[s["pkg"]])
@@ -1611,6 +1663,13 @@ def _handle_message_inner(msg):
         rid = (lr.get("id") or br.get("id") or "").strip()
         title = (lr.get("title") or br.get("title") or "").strip()
         log("interactive reply", rid or title)
+        if rid in ("idok", "idno"):
+            sess = get_session(wa_id, name)
+            if sess.get("step") == "confirm_id":
+                confirm_player_id(wa_id, sess, rid == "idok")
+            else:
+                send_text(wa_id, "مفيش حاجة مستنية تأكيد دلوقتي. اكتب: قائمة")
+            return
         if rid.startswith("pkg:"):
             pkg = rid[4:]
             if pkg in PRICE:
