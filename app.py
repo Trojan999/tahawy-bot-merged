@@ -2,7 +2,7 @@ import telebot
 from telebot import types
 import time
 import threading
-from flask import Flask
+from flask import Flask, request
 import os
 import json
 import urllib.request
@@ -1218,11 +1218,6 @@ def process(payload):
 
 # ---------------------------------------------------------------- wa web hooks
 # ---------------------------------------------------------------- web
-
-@app.get("/")
-def home():
-    return "Bot is running!"
-
 
 @app.get("/health")
 def health():
