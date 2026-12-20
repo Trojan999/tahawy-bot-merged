@@ -233,16 +233,31 @@ def _unpack_wa_sessions(items):
         print("session restore failed", repr(e)[:120], flush=True)
 
 
-ORDERS_PERSIST_MAX = 20
+ORDERS_PERSIST_MAX = 12
 orders = {}
 orders_lock = threading.Lock()
 
 
+ORDER_FIELDS = ("status", "pkg", "pubg", "wa", "amount", "ts")
+
+
 def _pack_orders():
+    """The order record that must survive a restart and the message cleanup."""
     try:
         with orders_lock:
             keys = list(orders)[-ORDERS_PERSIST_MAX:]
-            return {k: orders[k].get("status", "open") for k in keys}
+            out = {}
+            for k in keys:
+                rec = orders[k]
+                out[k] = {
+                    "s": rec.get("status", "open"),
+                    "p": str(rec.get("pkg", ""))[:12],
+                    "u": str(rec.get("pubg", ""))[:15],
+                    "w": str(rec.get("wa", ""))[:8],
+                    "a": rec.get("amount"),
+                    "t": str(rec.get("ts", ""))[:5],
+                }
+            return out
     except Exception as e:
         print("orders pack failed", repr(e)[:120], flush=True)
         return {}
@@ -251,11 +266,34 @@ def _pack_orders():
 def _unpack_orders(packed):
     try:
         with orders_lock:
-            for oid, status in packed.items():
-                if oid not in orders:
-                    orders[oid] = {"status": status}
+            for oid, val in packed.items():
+                if oid in orders:
+                    continue
+                if isinstance(val, dict):
+                    orders[oid] = {
+                        "status": val.get("s", "open"),
+                        "pkg": val.get("p", ""),
+                        "pubg": val.get("u", ""),
+                        "wa": val.get("w", ""),
+                        "amount": val.get("a"),
+                        "ts": val.get("t", ""),
+                    }
+                else:
+                    orders[oid] = {"status": val}
     except Exception as e:
         print("orders restore failed", repr(e)[:120], flush=True)
+
+
+def record_order(order_id, pkg="", pubg="", wa_id="", amount=None):
+    """Open an order and keep what the shop needs to answer questions later."""
+    with orders_lock:
+        rec = orders.setdefault(order_id, {})
+        rec["status"] = rec.get("status") or "open"
+        rec["pkg"] = pkg
+        rec["pubg"] = pubg
+        rec["wa"] = mask(wa_id)
+        rec["amount"] = amount
+        rec["ts"] = time.strftime("%H:%M")
 
 
 def order_status(order_id):
@@ -617,6 +655,33 @@ def admin_cmd(m):
     if m.from_user.id != ADMIN:
         return
     send_admin_panel("لوحة تحكم البوت")
+
+@bot.message_handler(commands=['order'])
+def order_cmd(m):
+    """Admin-only: what does the shop know about WA-0012?"""
+    if m.from_user.id != ADMIN:
+        return
+    parts = (m.text or "").split()
+    if len(parts) < 2:
+        bot.send_message(ADMIN, "اكتب رقم الطلب: /order WA-0012")
+        return
+    oid = parts[1].strip().upper()
+    with orders_lock:
+        rec = dict(orders.get(oid) or {})
+    if not rec:
+        bot.send_message(ADMIN, "مفيش طلب بالرقم " + oid + " في السجل (بنسجل آخر " + str(ORDERS_PERSIST_MAX) + " طلب).")
+        return
+    label = {"open": "مفتوح ⏳", "ok": "تم الشحن ✅", "no": "مرفوض ❌"}.get(rec.get("status"), "غير معروف")
+    bot.send_message(
+        ADMIN,
+        "🧾 " + oid + " — " + label + "\n"
+        "🎮 الباقة: " + str(rec.get("pkg") or "-") + "\n"
+        "💰 السعر: " + str(rec.get("amount") if rec.get("amount") is not None else "-") + " جنيه\n"
+        "🔢 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
+        "📱 العميل: " + str(rec.get("wa") or "-") + "\n"
+        "🕒 وقت الطلب: " + str(rec.get("ts") or "-"),
+    )
+
 
 @bot.message_handler(commands=['disk'])
 def disk_cmd(m):
@@ -1350,7 +1415,7 @@ def handle_text(wa_id, text, name=""):
         )
         with wa_orders_lock:
             wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
-        set_order_status(order_id, "open")
+        record_order(order_id, s["pkg"], s["pubg"], wa_id, PRICE[s["pkg"]])
         proof = s.get("proof")
         if proof is None and s.get("proof_media_id"):
             # restored session: the bytes do not ride on the panel, only the id
