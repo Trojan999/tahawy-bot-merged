@@ -592,9 +592,13 @@ def all_cb(c):
             if action == "ok":
                 send_buttons(wa_id, CONFIRM_TEXT)
                 bot.send_message(ADMIN, f"✅ تم الشحن — {order_id}")
+                # Every order transition redraws the panel, so the pinned panel
+                # never shows a state older than the last action.
+                send_admin_panel(f"✅ تم تأكيد طلب واتساب — {order_id}")
             elif action == "no":
                 send_buttons(wa_id, REJECT_TEXT)
                 bot.send_message(ADMIN, f"❌ تم الرفض — {order_id}")
+                send_admin_panel(f"❌ تم رفض طلب واتساب — {order_id}")
             try:
                 bot.edit_message_reply_markup(ADMIN, c.message.message_id, reply_markup=None)
             except Exception as e:
@@ -1198,6 +1202,7 @@ def handle_text(wa_id, text, name=""):
             wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
         notify_admin(summary, s.get("proof"), s.get("proof_type", "image/jpeg"),
                      order_id=order_id, wa_id=wa_id)
+        send_admin_panel(f"🆕 طلب واتساب جديد — {order_id}")
         return
 
     if s["step"] == "support":
@@ -1209,6 +1214,7 @@ def handle_text(wa_id, text, name=""):
             f"👤 الاسم: {s.get('name') or '-'}\n\n"
             f"{t[:900]}"
         )
+        send_admin_panel("🛟 شكوى واتساب جديدة")
         return
 
     if s["step"] == "done":
