@@ -1268,6 +1268,9 @@ else:
 
 def startup_panel_cleanup():
     time.sleep(5)
+    if not POLL_TELEGRAM:
+        print("startup panel cleanup skipped: not the polling instance")
+        return
     try:
         cleanup_panels()
         print("startup panel cleanup done")
