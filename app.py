@@ -312,7 +312,18 @@ def set_order_status(order_id, status):
         rec["status"] = status
 
 
-def state_payload():
+def state_payload(level=0):
+    """The state of record. `level` trims it to fit the panel's 4096 characters."""
+    seen_part = seen[-SEEN_PERSIST_MAX:] if level == 0 else (seen[-5:] if level == 1 else [])
+    order_msgs_part = list(state.get("admin_order_ids") or [])[-ORDER_MSGS_PERSIST_MAX:]
+    if level >= 2:
+        order_msgs_part = order_msgs_part[-10:]
+    if level >= 3:
+        order_msgs_part = order_msgs_part[-5:]
+    sessions_part = _pack_wa_sessions() if level < 3 else []
+    orders_part = _pack_orders()
+    if level >= 3:
+        orders_part = {k: orders_part[k] for k in list(orders_part)[-6:]}
     return {
         "v": 1,
         "auto_mode": bool(state.get("auto_mode", True)),
@@ -326,27 +337,27 @@ def state_payload():
         "order_counter": int(counter.get("n", 0)),
         # Recent inbound message ids ride along too, so a message Meta
         # redelivers around a restart is not processed a second time.
-        "seen": seen[-SEEN_PERSIST_MAX:],
+        "seen": seen_part,
         # Conversations in progress, so a customer who already sent his proof
         # does not fall back to the menu after a restart.
-        "wa_sessions": _pack_wa_sessions(),
+        "wa_sessions": sessions_part,
         # The order messages the admin chat is holding, so the cleanup that
         # deletes the oldest ones still works after a restart.
-        "order_msgs": list(state.get("admin_order_ids") or [])[-ORDER_MSGS_PERSIST_MAX:],
+        "order_msgs": order_msgs_part,
         # Order status, so a confirm button cannot fire twice - not even across
         # a restart.
-        "orders": _pack_orders(),
+        "orders": orders_part,
     }
 
 
-def state_line():
+def state_line(level=0):
     """Machine-readable line carried inside the pinned panel message.
 
     Telegram bots cannot read chat history, so after a restart the only message
     the bot can still find is the pinned one. The panel holds the pin, so the
     state rides on it as this single JSON line - never parsed from the wording.
     """
-    return "\n\n" + STATE_PREFIX + " " + json.dumps(state_payload(), ensure_ascii=False)
+    return "\n\n" + STATE_PREFIX + " " + json.dumps(state_payload(level), ensure_ascii=False)
 
 
 def apply_state_payload(d):
@@ -599,14 +610,35 @@ def send_admin_panel(text_prefix="لوحة تحكم البوت"):
         return _send_admin_panel_locked(text_prefix)
 
 
+PANEL_MAX = 3800  # Telegram's hard limit is 4096; leave room for the markup
+
+
+def _compose_panel(text_prefix, level):
+    return f"{text_prefix}\n\n{admin_status_line()}\n📍 التوقيت: مدينة العلمين" + state_line(level)
+
+
 def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت"):
-    t = f"{text_prefix}\n\n{admin_status_line()}\n📍 التوقيت: مدينة العلمين" + state_line()
     cleanup_panels()
+    text = None
+    for level in (0, 1, 2, 3):
+        candidate = _compose_panel(text_prefix, level)
+        if len(candidate) <= PANEL_MAX:
+            text = candidate
+            break
+    if text is None:
+        # Even the trimmed state is too big: the state itself still has to land.
+        text = state_line(3)
+        log("panel over budget, sending state only", len(text))
     try:
-        msg = bot.send_message(ADMIN, t, reply_markup=admin_panel_markup())
+        msg = bot.send_message(ADMIN, text, reply_markup=admin_panel_markup())
     except Exception as e:
         print("panel send failed", e)
-        return False
+        try:
+            msg = bot.send_message(ADMIN, state_line(3))
+            log("panel fell back to state-only after a send failure")
+        except Exception as e2:
+            log("PANEL WRITE FAILED - state of record not persisted", repr(e2)[:120])
+            return False
     remember_panel_id(msg.message_id)
     try:
         bot.pin_chat_message(ADMIN, msg.message_id, disable_notification=True)
