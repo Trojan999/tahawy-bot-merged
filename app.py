@@ -650,10 +650,30 @@ def send_admin_panel(text_prefix="لوحة تحكم البوت"):
 PANEL_MAX = 3800  # Telegram's hard limit is 4096; leave room for the markup
 
 
+def panel_face_line():
+    """The one line a partner sees. Plain Arabic, the way he would say it."""
+    closed, reason, left, prayer = get_closure_status()
+    if not state["bot_enabled"]:
+        return "🔴 المتجر متوقف"
+    if state["maintenance_until"] and now_cairo() < state["maintenance_until"]:
+        return "🔧 صيانة — باقي " + fmt_left(left)
+    if closed and reason == "prayer":
+        return "🕌 متوقف مؤقتًا للصلاة — باقي " + fmt_left(left)
+    if closed and reason == "night":
+        return "🌙 المتجر مقفول — يفتح بعد " + fmt_left(left)
+    if not state["auto_mode"]:
+        return "🟣 المتجر شغال — يدوي"
+    return "🟢 المتجر شغال"
+
+
 def _compose_panel(text_prefix, level):
-    # El Alamein, not Cairo: he lives there and his prayer pause follows it.
-    head = f"{text_prefix}\n\n{admin_status_line()}\n📍 التوقيت: مدينة العلمين"
-    return html.escape(head, quote=False) + state_line(level, spoiler=True)
+    # Everything technical rides in one spoiler at the bottom: the timezone (El
+    # Alamein, which drives the prayer pause), the memory figure, and the state
+    # line the bot reads back after a restart. A partner sees only the status.
+    raw_state = STATE_PREFIX + " " + json.dumps(state_payload(level), ensure_ascii=False)
+    hidden = "📍 التوقيت: مدينة العلمين\n💾 الذاكرة: " + str(rss_mb()) + " MB\n" + raw_state
+    return (html.escape(panel_face_line(), quote=False) + "\n\n"
+            + '<span class="tg-spoiler">' + html.escape(hidden, quote=False) + "</span>")
 
 
 def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت"):
@@ -669,7 +689,7 @@ def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت"):
             break
     if text is None:
         # Even the trimmed state is too big: the state itself still has to land.
-        text = state_line(3)
+        text = html.escape(state_line(3), quote=False)
         log("panel over budget, sending state only", len(text))
     try:
         msg = bot.send_message(ADMIN, text, reply_markup=admin_panel_markup(), parse_mode="HTML")
