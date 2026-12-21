@@ -1756,11 +1756,11 @@ if "_PENDING_COUNTER" in globals():
 wa_orders = {}
 
 
-# ---- repeat alerts for an order nobody has acknowledged -------------------
-# Free version of the paid SMS idea: the same alert again every minute until he
-# presses "شفت", capped, and it carries how long the order has been waiting.
-WA_REMIND_SECONDS = int(os.environ.get("WA_REMIND_SECONDS", "60") or 60)
-WA_REMIND_MAX = int(os.environ.get("WA_REMIND_MAX", "10") or 10)
+# ---- the only alert rule: three nudges, then silence ----------------------
+# An order that is still undecided gets one line at five, ten and fifteen
+# minutes, and nothing after that. One line, never the whole card, and it stops
+# the moment he decides. Nothing is sent outside opening hours.
+NUDGE_AT_MINUTES = (5, 10, 15)
 
 pending_orders = {}
 pending_lock = threading.Lock()
@@ -1803,7 +1803,6 @@ def claim_order(order_id, uid, name):
         rec["who_id"] = str(uid)
     return True
 WA_CARDS_MAX = 8
-QUEUE_NUDGE_AFTER = 5 * 60
 
 
 def remember_card(order_id, text, proof=None, ptype="image/jpeg", wa_id=None):
@@ -1896,85 +1895,61 @@ def order_wait_text(sec):
     return f"{m // 60} ساعة و {m % 60} دقيقة"
 
 
-def send_order_reminder(order_id, rec, waited, last):
-    info = wa_orders.get(order_id) or {}
-    head = "🔔 آخر تنبيه" if last else "⏰ تنبيه"
-    body = (
-        f"{head} — الطلب {order_id} لسه مستني تأكيدك\n"
-        f"⏱️ فات {order_wait_text(waited)} من أول ما وصل\n"
-        f"🎮 {info.get('pkg') or '-'}\n"
-        f"🔢 ID اللاعب: {info.get('pubg') or '-'}\n\n"
-        "اضغط شفت ✅ لما تشوفه ومش هبعت تاني."
-    )
+def nudge_text(order_id, pkg, minutes, last=False):
+    body = ("⏰ الطلب " + str(order_id) + " مستني قرارك من " + str(minutes)
+            + (" دقايق" if minutes < 11 else " دقيقة") + " — 🎮 " + str(pkg))
     if last:
-        body += "\n(ده آخر تنبيه — مش هبعت تاني)"
-    m = types.InlineKeyboardMarkup()
-    m.add(
-        types.InlineKeyboardButton("👀 شفت ✅", callback_data=f"wa:seen:{order_id}:{rec['wa_id']}"),
-        types.InlineKeyboardButton("✅ نعم تم الشحن", callback_data=f"wa:ok:{order_id}:{rec['wa_id']}"),
-        types.InlineKeyboardButton("❌ رفض", callback_data=f"wa:no:{order_id}:{rec['wa_id']}"),
-    )
-    try:
-        bot.send_message(ADMIN, body, reply_markup=m)
-    except Exception as e:
-        print("order reminder failed", mask_text(e))
+        body += " (آخر تنبيه)"
+    return body
 
 
-def send_queue_nudge(order_id, rec):
+def send_queue_nudge(order_id, rec, minutes):
     info = wa_orders.get(order_id) or {}
     with orders_lock:
         stored = dict(orders.get(order_id) or {})
     pkg = info.get("pkg") or stored.get("pkg") or "-"
+    last = minutes >= NUDGE_AT_MINUTES[-1]
     try:
-        bot.send_message(
-            ADMIN,
-            "⏰ الطلب " + str(order_id) + " مستني قرارك من 5 دقايق — 🎮 " + str(pkg),
-        )
+        bot.send_message(ADMIN, nudge_text(order_id, pkg, minutes, last))
     except Exception as e:
         print("queue nudge failed", mask_text(e, 120))
 
 
 def tick_reminders(now=None):
-    """One pass: re-alert every order still waiting, then stop when told to."""
+    """One pass: at most three one-line nudges per undecided order, then silence.
+
+    The count of nudges already sent is kept on the order, so a tick that lands
+    twice, or a restart, cannot repeat one.
+    """
     now = time.time() if now is None else now
     with pending_lock:
         items = list(pending_orders.items())
-    # The five-minute nudge: one line, once per order, and only while the shop
-    # is open - the same quiet hours the other alerts respect.
     try:
         closed = get_closure_status()[0]
     except Exception:
         closed = False
     for order_id, rec in items:
-        if rec.get("nudged"):
-            continue
-        if order_status(order_id) in ("ok", "no"):
-            continue
-        if now - rec["since"] < QUEUE_NUDGE_AFTER:
-            continue
-        if closed:
-            continue
-        send_queue_nudge(order_id, rec)
-        with pending_lock:
-            r = pending_orders.get(order_id)
-            if r is not None:
-                r["nudged"] = True
-    for order_id, rec in items:
-        if rec.get("done"):
-            continue
         if order_status(order_id) in ("ok", "no"):
             clear_pending_order(order_id)
             continue
-        if now - rec["last"] < WA_REMIND_SECONDS:
+        waited = now - rec["since"]
+        sent = int(rec.get("sent") or 0)
+        if sent >= len(NUDGE_AT_MINUTES):
             continue
-        last = (rec["sent"] + 1) >= WA_REMIND_MAX
-        send_order_reminder(order_id, rec, now - rec["since"], last)
+        due = NUDGE_AT_MINUTES[sent] * 60
+        if waited < due:
+            continue
+        if closed:
+            # Outside opening hours nothing is sent, and nothing is counted, so
+            # the first nudge still arrives when the shop opens.
+            continue
+        send_queue_nudge(order_id, rec, NUDGE_AT_MINUTES[sent])
         with pending_lock:
             r = pending_orders.get(order_id)
             if r is not None:
-                r["sent"] += 1
+                r["sent"] = sent + 1
                 r["last"] = now
-                if last:
+                if r["sent"] >= len(NUDGE_AT_MINUTES):
                     r["done"] = True
 
 
