@@ -2198,6 +2198,24 @@ def lookup_player_name(pid):
     return last
 
 
+# ---------------------------------------------------------------- transport
+# The conversation engine talks to a customer through exactly these functions.
+# A session key says which channel: a phone number for WhatsApp, "tg:<id>" for
+# Telegram. Everything above this line is channel-blind.
+TG_PREFIX = "tg:"
+
+
+def is_tg(key):
+    return str(key or "").startswith(TG_PREFIX)
+
+
+def tg_chat_id(key):
+    try:
+        return int(str(key)[len(TG_PREFIX):])
+    except Exception:
+        return None
+
+
 def graph_post(payload):
     r = requests.post(
         f"{GRAPH}/{WA_PHONE_ID}/messages",
@@ -2211,6 +2229,15 @@ def graph_post(payload):
 
 
 def send_text(wa_id, body):
+    if is_tg(wa_id):
+        cid = tg_chat_id(wa_id)
+        if cid is None:
+            return None
+        try:
+            return bot.send_message(cid, body[:4096])
+        except Exception as e:
+            print("tg send failed", mask_text(e, 120))
+            return None
     graph_post(
         {
             "messaging_product": "whatsapp",
@@ -2223,6 +2250,18 @@ def send_text(wa_id, body):
 
 def send_buttons(wa_id, body, buttons=None):
     """Message with quick-reply buttons (max 3). Falls back to plain text."""
+    if is_tg(wa_id):
+        cid = tg_chat_id(wa_id)
+        if cid is None:
+            return None
+        try:
+            m = types.InlineKeyboardMarkup()
+            for i, t in (buttons or []):
+                m.add(types.InlineKeyboardButton(t[:60], callback_data=str(i)))
+            return bot.send_message(cid, body[:4096], reply_markup=m)
+        except Exception as e:
+            print("tg buttons failed", mask_text(e, 120))
+            return None
     if not buttons:
         buttons = [("cmd:menu", "🏠 القائمة الرئيسية"), ("cmd:support", "🛟 للشكوى والدعم")]
     r = graph_post(
@@ -2265,6 +2304,25 @@ def support_intro(wa_id, name=""):
 
 def send_packages(wa_id):
     """Interactive list: one row per package, so the customer taps instead of typing."""
+    if is_tg(wa_id):
+        cid = tg_chat_id(wa_id)
+        if cid is None:
+            return None
+        try:
+            m = types.InlineKeyboardMarkup()
+            for pkg, price in WA_CASH:
+                m.add(types.InlineKeyboardButton(str(pkg) + " — " + str(price) + " جنيه",
+                                                 callback_data="pkg:" + str(pkg)))
+            return bot.send_message(
+                cid,
+                "مرحبًا بك في " + STORE + "\n"
+                "شحن سريع وآمن وبسعر مناسب لك\n\n"
+                "اختر الباقة من الأسفل 👇",
+                reply_markup=m,
+            )
+        except Exception as e:
+            print("tg packages failed", mask_text(e, 120))
+            return None
     rows = [
         {
             "id": f"pkg:{pkg}",
@@ -2298,8 +2356,23 @@ def send_packages(wa_id):
     )
 
 
-def get_media(media_id):
+def get_media(media_id, key=""):
     """Return (bytes, content_type) for an inbound media id, or (None, None)."""
+    if is_tg(key):
+        # Telegram hands us a file id, not a WhatsApp media id.
+        try:
+            f = _call_with_timeout(bot.get_file, media_id)
+            path = getattr(f, "file_path", None)
+            if not path:
+                return None, None
+            r = requests.get("https://api.telegram.org/file/bot" + TOKEN + "/" + path, timeout=20)
+            if r.status_code >= 300:
+                log("tg media failed", r.status_code)
+                return None, None
+            return r.content, "image/jpeg"
+        except Exception as e:
+            log("tg media failed", repr(e)[:100])
+            return None, None
     try:
         r = requests.get(
             f"{GRAPH}/{media_id}",
@@ -2546,6 +2619,18 @@ def resume_flow(wa_id, s, name="", confirm_tap=False):
     if step == "proof":
         send_payment_prompt(wa_id, s)
         return True
+    if step == "offer_id" and s.get("pkg"):
+        try:
+            if offer_last_id(wa_id, s, s.get("pkg")):
+                return True
+        except Exception:
+            pass
+    if step == "offer_sender":
+        try:
+            if offer_last_sender(wa_id, s):
+                return True
+        except Exception:
+            pass
     if step == "confirm_sender" and s.get("sender_pending"):
         ask_sender_confirm(wa_id, s, str(s.get("sender_pending")))
         return True
@@ -2712,7 +2797,7 @@ def finish_order(wa_id, s, sender, name=""):
     if proof is None and s.get("proof_media_id"):
         # restored session: the bytes do not ride on the panel, only the id
         try:
-            proof, ctype2 = get_media(s["proof_media_id"])
+            proof, ctype2 = get_media(s["proof_media_id"], wa_id)
             if proof is not None:
                 s["proof"] = proof
                 s["proof_type"] = ctype2 or s.get("proof_type") or "image/jpeg"
@@ -2849,6 +2934,15 @@ def handle_text(wa_id, text, name=""):
         send_buttons(wa_id, "طلبك تحت المراجعة ✅")
         return
 
+    # A customer asking a question mid-order keeps his place: only a finished
+    # or idle conversation starts over. This also protects the human-reply path,
+    # which will forward from exactly here.
+    if s.get("step") not in WA_SESSION_IDLE_STEPS:
+        try:
+            if resume_flow(wa_id, s, name):
+                return
+        except Exception as e:
+            print("resume after unknown text failed", repr(e)[:120])
     new_session(wa_id, name)
     # The tappable list, never the plain-text menu: the customer taps a package.
     send_packages(wa_id)
@@ -2863,7 +2957,7 @@ def handle_image(wa_id, media_id, mime, name=""):
         send_text(wa_id, "وصلت الصورة ✅ اختار الباقة من القائمة:")
         send_packages(wa_id)
         return
-    body, ctype = get_media(media_id)
+    body, ctype = get_media(media_id, wa_id)
     if body is None:
         send_text(wa_id, "مقدرتش أستلم الصورة 😕\nابعت اسكرين التحويل تاني 👇")
         return
@@ -2915,6 +3009,29 @@ def _session_guard(wa_id):
             lk = threading.Lock()
             SESSION_LOCKS[wa_id] = lk
         return lk
+
+
+def tg_feed(uid, kind, payload, name=""):
+    """Feed a Telegram customer message into the conversation engine.
+
+    The engine sees the same message shape it sees from WhatsApp; only the
+    session key says which channel to answer on.
+    """
+    key = TG_PREFIX + str(uid)
+    msg = {"id": "tg-%s-%s" % (uid, time.time_ns()), "from": key,
+           "profile": {"name": (name or "").strip()}}
+    if kind == "text":
+        msg["type"] = "text"
+        msg["text"] = {"body": payload}
+    elif kind == "button":
+        msg["type"] = "interactive"
+        msg["interactive"] = {"button_reply": {"id": str(payload), "title": str(payload)}}
+    elif kind == "image":
+        msg["type"] = "image"
+        msg["image"] = {"id": payload, "mime_type": "image/jpeg"}
+    else:
+        msg["type"] = kind
+    return handle_message(msg)
 
 
 def handle_message(msg):
