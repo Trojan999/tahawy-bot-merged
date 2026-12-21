@@ -1151,6 +1151,37 @@ def show_pkgs(cid):
     except:
         bot.send_message(cid, t, reply_markup=m)
 
+def tg_ask_id_confirm(uid, chat_id, pid):
+    """The only way the Telegram flow moves past the id: a name to confirm.
+
+    Nothing that mentions payment may be sent before the tap.
+    """
+    pid = str(pid or "").strip().replace(" ", "")
+    data[uid]["pubg"] = pid
+    data[uid]["step"] = "confirm_id"
+    status, game_name = "unknown", None
+    if WA_NAME_LOOKUP:
+        try:
+            status, game_name = lookup_player_name(pid)
+        except Exception as e:
+            print("tg lookup failed", mask_text(e, 120))
+    if status == "invalid":
+        data[uid]["pubg"] = None
+        data[uid]["step"] = "id"
+        bot.send_message(chat_id, "الـ ID ده مش موجود في ببجي ❌\nراجعه من البروفايل واكتبه تاني 👇")
+        return
+    m2 = types.InlineKeyboardMarkup()
+    m2.add(btn("✅ صح", "tgid_ok"), btn("❌ غلط", "tgid_no"))
+    if status == "valid" and game_name:
+        data[uid]["pending_name"] = game_name
+        bot.send_message(chat_id, "الاسم المسجل على الـ ID ده:\n\n" + game_name
+                         + "\n\nاسمك " + game_name + "؟", reply_markup=m2)
+    else:
+        bot.send_message(chat_id, "الـ ID اللي هتشحن عليه:\n\n" + " ".join(pid)
+                         + "\n\nراجعه كويس — لو فيه رقم غلط الشحن هيروح لحساب تاني.",
+                         reply_markup=m2)
+
+
 def show_payment_instructions(uid):
     d = data[uid]
     pkg = d["pkg"]
@@ -1566,29 +1597,7 @@ def txt_h(m):
         if not pid.isdigit() or not (6 <= len(pid) <= 15):
             bot.send_message(m.chat.id, "الـ ID لازم يكون أرقام بس (من 6 لـ 15 رقم).\nاكتبه تاني 👇")
             return
-        data[uid]["pubg"] = pid
-        data[uid]["step"] = "confirm_id"
-        status, game_name = "unknown", None
-        if WA_NAME_LOOKUP:
-            try:
-                status, game_name = lookup_player_name(pid)
-            except Exception as e:
-                print("tg lookup failed", mask_text(e, 120))
-        if status == "invalid":
-            data[uid]["pubg"] = None
-            data[uid]["step"] = "id"
-            bot.send_message(m.chat.id, "الـ ID ده مش موجود في ببجي ❌\nراجعه من البروفايل واكتبه تاني 👇")
-            return
-        m2 = types.InlineKeyboardMarkup()
-        m2.add(btn("✅ صح", "tgid_ok"), btn("❌ غلط", "tgid_no"))
-        if status == "valid" and game_name:
-            data[uid]["pending_name"] = game_name
-            bot.send_message(m.chat.id, "الاسم المسجل على الـ ID ده:\n\n" + game_name
-                             + "\n\nاسمك " + game_name + "؟", reply_markup=m2)
-        else:
-            bot.send_message(m.chat.id, "الـ ID اللي هتشحن عليه:\n\n" + " ".join(pid)
-                             + "\n\nراجعه كويس — لو فيه رقم غلط الشحن هيروح لحساب تاني.",
-                             reply_markup=m2)
+        tg_ask_id_confirm(uid, m.chat.id, pid)
         return
     if st == "sender":
         data[uid]["sender"] = m.text
@@ -1633,8 +1642,14 @@ def ph_h(m):
     d = data[uid]
     if st == "id":
         d["prof"] = m.photo[-1].file_id
-        d["pubg"] = (m.caption or "").strip() or "سكرين - شوف الصورة"
-        show_payment_instructions(uid)
+        cap = (m.caption or "").strip().replace(" ", "")
+        if cap.isdigit() and 6 <= len(cap) <= 15:
+            # The id came in the caption: same confirmation as a typed one.
+            tg_ask_id_confirm(uid, m.chat.id, cap)
+            return
+        # A picture is not an id. Ask for the id and stay put: nothing that
+        # mentions payment is sent until the name is confirmed.
+        bot.send_message(m.chat.id, "استلمت الصورة ✅ بس محتاج الـ ID مكتوب أرقام.\nاكتبه هنا 👇")
         return
     if st == "transfer":
         d["trans"] = m.photo[-1].file_id
@@ -2118,7 +2133,7 @@ def is_test_number(wa_id):
 # the caller falls back to reading the number back to the customer.
 WA_NAME_LOOKUP = os.environ.get("WA_NAME_LOOKUP", "1").strip().lower() not in ("0", "false", "no")
 WA_LOOKUP_URL = "https://api.g2bulk.com/v1/games/checkPlayerId"
-WA_LOOKUP_TIMEOUT = float(os.environ.get("WA_LOOKUP_TIMEOUT", "3") or 3)
+WA_LOOKUP_TIMEOUT = float(os.environ.get("WA_LOOKUP_TIMEOUT", "4.5") or 4.5)
 WA_LOOKUP_TTL = int(os.environ.get("WA_LOOKUP_TTL", "600") or 600)
 
 _name_cache = {}
