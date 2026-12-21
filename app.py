@@ -1211,6 +1211,8 @@ def start(m):
     if is_customer_blocked(uid):
         send_closed_to_customer(m.chat.id)
         return
+    if TG_ENGINE:
+        return tg_engine_update(m.chat.id, "text", "/start", m.from_user.first_name or "")
     data[uid] = {}
     data[uid]["name"] = m.from_user.first_name
     data[uid]["user"] = m.from_user.username
@@ -1282,6 +1284,8 @@ def all_cb(c):
     d = c.data
     cid = c.message.chat.id
     bot.answer_callback_query(c.id)
+    if TG_ENGINE and uid != ADMIN and not d.startswith("adm_"):
+        return tg_engine_update(cid, "button", d, c.from_user.first_name or "")
     if d.startswith("adm_"):
         if uid != ADMIN:
             return
@@ -1556,6 +1560,8 @@ def txt_h(m):
         if uid == ADMIN and text_now == PANEL_BUTTON:
             send_admin_panel("لوحة تحكم البوت")
         return
+    if TG_ENGINE and uid != ADMIN:
+        return tg_engine_update(m.chat.id, "text", m.text or "", m.from_user.first_name or "")
     if uid == ADMIN:
         if uid in data and data[uid].get("step") == "admin_reply":
             u2 = data[uid].get("reply_to")
@@ -1637,6 +1643,9 @@ def txt_h(m):
 @bot.message_handler(content_types=['photo'])
 def ph_h(m):
     uid = m.from_user.id
+    if TG_ENGINE and uid != ADMIN:
+        return tg_engine_update(m.chat.id, "image", m.photo[-1].file_id,
+                                m.from_user.first_name or "", m.caption or "")
     if uid not in data: return
     st = data[uid].get("step")
     d = data[uid]
@@ -2291,6 +2300,15 @@ def send_buttons(wa_id, body, buttons=None):
 def support_intro(wa_id, name=""):
     s = get_session(wa_id, name)
     s["step"] = "support"
+    if is_tg(wa_id):
+        # Telegram keeps the support text and the single button it has always
+        # had: nothing on this screen changes for a Telegram customer.
+        send_buttons(
+            wa_id,
+            "🛟 اكتب شكوتك 🛟\n📱 او كلمنا واتساب: " + MYNUM,
+            [("cmd:menu", "🏠 الرجوع للقائمة الرئيسية")],
+        )
+        return
     # The customer is already inside WhatsApp, so the number is named as the
     # support line and never as "WhatsApp": otherwise it reads as if he is being
     # sent to WhatsApp from WhatsApp, and he cannot tell who he is talking to.
@@ -2302,6 +2320,10 @@ def support_intro(wa_id, name=""):
     )
 
 
+# The package-button face Telegram has always had, one emoji per package.
+TG_PKG_EMOJI = {"30UC": "🎮", "60UC": "🎮", "325UC": "🔥", "660UC": "💎", "1800UC": "👑"}
+
+
 def send_packages(wa_id):
     """Interactive list: one row per package, so the customer taps instead of typing."""
     if is_tg(wa_id):
@@ -2310,14 +2332,20 @@ def send_packages(wa_id):
             return None
         try:
             m = types.InlineKeyboardMarkup()
+            m.row_width = 2
             for pkg, price in WA_CASH:
-                m.add(types.InlineKeyboardButton(str(pkg) + " — " + str(price) + " جنيه",
-                                                 callback_data="pkg:" + str(pkg)))
-            return bot.send_message(
+                m.add(types.InlineKeyboardButton(
+                    TG_PKG_EMOJI.get(pkg, "🎮") + " " + str(pkg) + " - " + str(price) + "ج",
+                    callback_data="pkg:" + str(pkg)))
+            # Telegram's own greeting: the store photo, the working-hours line
+            # and the package buttons, exactly as a Telegram customer sees it.
+            return bot.send_photo(
                 cid,
-                "مرحبًا بك في " + STORE + "\n"
+                PHOTO_URL,
+                caption="مرحبًا بك في " + STORE + "\n\n"
+                "هام: علمًا أن مواعيد العمل الرسمية من الساعة 9 صباحًا حتى الساعة 11 مساءً\n\n"
                 "شحن سريع وآمن وبسعر مناسب لك\n\n"
-                "اختر الباقة من الأسفل 👇",
+                "اختر الباقة:",
                 reply_markup=m,
             )
         except Exception as e:
@@ -2556,7 +2584,69 @@ def parse_package(text):
     return None
 
 
+# Which payment methods each channel offers, as data. Adding or removing a
+# method is one line here, and a channel that does not list a method never
+# mentions it: no greyed button, no refusal after he has chosen it.
+PAY_METHODS = {
+    "whatsapp": ("cash",),
+    "telegram": ("cash", "binance"),
+}
+PAY_LABEL = {"cash": "💳 محفظة كاش", "binance": "🟡 Binance"}
+
+
+def pay_methods_for(key):
+    return PAY_METHODS["telegram" if is_tg(key) else "whatsapp"]
+
+
+def pay_offered(key, method):
+    return method in pay_methods_for(key)
+
+
+def send_photo_url(key, url, caption=""):
+    """Send an image by URL. Only Telegram is implemented: no WhatsApp customer
+    flow asks for one, and a method his channel does not offer never reaches
+    its instructions."""
+    if not is_tg(key):
+        return None
+    cid = tg_chat_id(key)
+    if cid is None:
+        return None
+    return bot.send_photo(cid, url, caption=caption)
+
+
+def ask_payment_method(wa_id, s):
+    """A channel that offers one method goes straight to its instructions, so
+    the WhatsApp customer sees exactly what he saw before. A channel that
+    offers more than one asks, using only what that channel offers."""
+    methods = pay_methods_for(wa_id)
+    if len(methods) <= 1:
+        s["method"] = methods[0]
+        send_payment_prompt(wa_id, s)
+        return
+    s["step"] = "method"
+    send_buttons(
+        wa_id,
+        "👇 اختار طريقة الدفع 👇",
+        [("pay:" + m, PAY_LABEL.get(m, m)) for m in methods],
+    )
+
+
 def send_payment_prompt(wa_id, s):
+    method = s.get("method") or "cash"
+    if not pay_offered(wa_id, method):
+        # Not offered on his channel: he never sees it, and is never refused
+        # after choosing it - he just gets the method his channel has.
+        method = pay_methods_for(wa_id)[0]
+    if method == "binance":
+        amt = USDT[s["pkg"]]
+        send_text(wa_id, f"💸 حول {amt} USDT\n🟡 Binance: {BINANCE}")
+        steps = ("امشي على الخطوات في الصورة دي 👇\n"
+                 "1- دوس Pay\n2- دوس إرسال\n3- اختار إرسال إلى مستخدم Binance\n"
+                 "4- اكتب الـ ID ده: " + str(BINANCE) + "\n"
+                 "متحولش على عنوان ولا شبكة، بالـ ID بس\n\n📸 ابعت اسكرين التحويل 👇")
+        if send_photo_url(wa_id, BINANCE_PHOTO_URL, steps) is None:
+            send_text(wa_id, steps)
+        return
     send_text(
         wa_id,
         f"💸 حوّل {PRICE[s['pkg']]} جنيه على محفظة فودافون كاش:\n{WA_WALLET}\n\n"
@@ -2616,7 +2706,13 @@ def resume_flow(wa_id, s, name="", confirm_tap=False):
     if step == "player_id":
         send_text(wa_id, "اكتب الـ ID 👇")
         return True
+    if step == "method":
+        ask_payment_method(wa_id, s)
+        return True
     if step == "proof":
+        if not s.get("method"):
+            ask_payment_method(wa_id, s)
+            return True
         send_payment_prompt(wa_id, s)
         return True
     if step == "offer_id" and s.get("pkg"):
@@ -2654,7 +2750,7 @@ def confirm_player_id(wa_id, s, ok):
         s["id_confirmed"] = True
         s["step"] = "proof"
         send_text(wa_id, "تمام ✅ اتأكدنا من الـ ID: " + " ".join(str(s["pubg"])))
-        send_payment_prompt(wa_id, s)
+        ask_payment_method(wa_id, s)
         return
     s["pubg_pending"] = None
     s["pending_name"] = None
@@ -2678,6 +2774,17 @@ def choose_package(wa_id, pkg, name=""):
             s["step"] = "player_id"
     # No interim "we are checking" line: the customer types the id and the next
     # thing he sees is the name itself.
+    if is_tg(wa_id):
+        # Telegram has always answered a package tap with the store photo and
+        # its own store line; the id question rides in the caption. No buttons
+        # here: the method menu comes after the id, not at this step.
+        caption = (
+            f"✅ اخترت {pkg} — {PRICE[pkg]} جنيه\n🔥 TAHAWY STORE 🔥\n\n"
+            "اكتب ID اللاعب في ببجي.\n"
+            "هتلاقيه في اللعبة: البروفايل ← ID"
+        )
+        if send_photo_url(wa_id, PHOTO_URL, caption) is not None:
+            return
     send_text(
         wa_id,
         f"✅ اخترت {pkg} — {PRICE[pkg]} جنيه\n\n"
@@ -3011,6 +3118,22 @@ def _session_guard(wa_id):
         return lk
 
 
+# The swap flag. Off by default: Telegram customers keep the old flow until
+# someone sets TG_ENGINE=1 in the service's environment. One variable, and it
+# is the only thing the night swap has to change.
+TG_ENGINE = os.environ.get("TG_ENGINE", "0").strip() == "1"
+
+
+def tg_engine_update(chat_id, kind, payload, name="", caption=""):
+    """Route one Telegram customer update into the conversation engine."""
+    if kind == "image" and caption:
+        cap = digits(caption).strip().replace(" ", "")
+        sess = wa_state.get(TG_PREFIX + str(chat_id)) or {}
+        if cap and sess.get("step") in ("player_id", "offer_id"):
+            return tg_feed(chat_id, "text", cap, name)
+    return tg_feed(chat_id, kind, payload, name)
+
+
 def tg_feed(uid, kind, payload, name=""):
     """Feed a Telegram customer message into the conversation engine.
 
@@ -3158,6 +3281,22 @@ def _handle_message_inner(msg):
             else:
                 sess["step"] = "sender"
                 send_text(wa_id, "تمام ✅ اكتب رقم الموبايل اللي حوّلت منو 📱")
+            return
+        if rid.startswith("pay:"):
+            sess = get_session(wa_id, name)
+            method = rid[4:]
+            if not sess.get("id_confirmed") or sess.get("step") not in ("method", "proof"):
+                # A method tap before the id is confirmed must not skip it.
+                if not resume_flow(wa_id, sess, name, confirm_tap=False):
+                    new_session(wa_id, name)
+                    send_packages(wa_id)
+                return
+            if pay_offered(wa_id, method):
+                sess["method"] = method
+                sess["step"] = "proof"
+                send_payment_prompt(wa_id, sess)
+            else:
+                ask_payment_method(wa_id, sess)
             return
         if rid.startswith("pkg:"):
             pkg = rid[4:]
