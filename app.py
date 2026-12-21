@@ -1555,7 +1555,10 @@ def parse_test_numbers(raw):
 
 # Numbers exempt from the ID confirmation and the amount check, so the owner
 # can test the bot end to end. Comma-separated, any of the usual spellings.
-WA_TEST_NUMBERS = parse_test_numbers(os.environ.get("WA_TEST_NUMBERS", "201204030139"))
+# No default on purpose: an unset variable must mean "nobody is exempt". A
+# hardcoded default silently turned the exemption back on whenever the variable
+# was removed, and the owner's own test order then skipped the name lookup.
+WA_TEST_NUMBERS = parse_test_numbers(os.environ.get("WA_TEST_NUMBERS", ""))
 
 
 def is_test_number(wa_id):
@@ -1888,7 +1891,9 @@ def choose_package(wa_id, pkg, name=""):
     s["pkg"] = pkg
     s["step"] = "player_id"
     notice = ""
-    if WA_NAME_LOOKUP:
+    if WA_NAME_LOOKUP and not is_test_number(wa_id):
+        # Only when the lookup is really going to run: a number that skips the
+        # check must not be told that a check is happening.
         notice = "\n\n🔎 بنتأكد من الـ ID واسم اللاعب في ببجي... لحظة"
     send_text(
         wa_id,
@@ -1936,7 +1941,7 @@ def handle_text(wa_id, text, name=""):
 
     if s["step"] == "player_id":
         pid = t.replace(" ", "")
-        if WA_NAME_LOOKUP and not s.get("no_lookup") and pid in ("تخطي", "تخطى", "skip", "لا"):
+        if WA_NAME_LOOKUP and not s.get("no_lookup") and pid in ("تخطي", "تخطى", "skip"):
             # He declined the name check. Nothing leaves the bot; he gets the
             # spaced read-back instead. The prompt never offers this, so only a
             # customer who types it himself ever reaches this branch.
@@ -2036,7 +2041,6 @@ def handle_text(wa_id, text, name=""):
             f"🎮 الباقة: {s['pkg']}\n"
             f"💰 السعر: {PRICE[s['pkg']]} جنيه\n"
             f"🔢 ID اللاعب: {s['pubg']}\n"
-            + ("   ↳ للمقارنة في Midasbuy: " + " ".join(str(s["pubg"])) + "\n" if s.get("pubg") else "")
             + f"📱 الرقم اللي حوّل منه: {sender}\n"
             f"💬 رقم الواتساب: {wa_id}\n"
             f"👤 الاسم: {s.get('name') or '-'}"
@@ -2374,6 +2378,8 @@ def set_recovery(status):
 
 def startup_panel_cleanup():
     rlog("startup recovery thread started")
+    rlog("test-number exemption:", "off" if not WA_TEST_NUMBERS else "on for %d number(s)" % len(WA_TEST_NUMBERS))
+    rlog("player-name lookup:", "on" if WA_NAME_LOOKUP else "off")
     set_recovery("thread started")
     time.sleep(5)
     if not POLL_TELEGRAM:
