@@ -289,7 +289,8 @@ orders = {}
 orders_lock = threading.Lock()
 
 
-ORDER_FIELDS = ("status", "pkg", "pubg", "wa", "amount", "ts")
+ORDER_FIELDS = ("status", "pkg", "pubg", "wa", "amount", "ts",
+                "key", "paid_at", "late")
 
 
 def _pack_orders():
@@ -308,6 +309,12 @@ def _pack_orders():
                     "a": rec.get("amount"),
                     "t": str(rec.get("ts", ""))[:5],
                     "b": str(rec.get("who", ""))[:12],
+                    # Who to answer on, and when his transfer was confirmed:
+                    # the late rule counts from this moment and has to survive
+                    # a deploy, otherwise the clock starts again every restart.
+                    "k": str(rec.get("key", ""))[:24],
+                    "pa": int(rec.get("paid_at") or 0),
+                    "lt": int(rec.get("late") or 0),
                 }
             return out
     except Exception as e:
@@ -330,6 +337,9 @@ def _unpack_orders(packed):
                         "amount": val.get("a"),
                         "ts": val.get("t", ""),
                         "who": val.get("b", ""),
+                        "key": val.get("k", ""),
+                        "paid_at": int(val.get("pa") or 0),
+                        "late": int(val.get("lt") or 0),
                     }
                 else:
                     orders[oid] = {"status": val}
@@ -351,6 +361,11 @@ def record_order(order_id, pkg="", pubg="", wa_id="", amount=None):
         rec["wa"] = mask(wa_id)
         rec["amount"] = amount
         rec["ts"] = time.strftime("%H:%M")
+        # The full key is what a message to this customer needs; the masked one
+        # above is what a human may read. The moment the order is open is the
+        # moment the transfer was confirmed, and the late clock starts here.
+        rec["key"] = str(wa_id or "")[:24]
+        rec["paid_at"] = int(time.time())
 
 
 # ---------------------------------------------------------------- customers
@@ -1380,6 +1395,8 @@ def all_cb(c):
                 return
         if len(parts) >= 4:
             action, order_id, wa_id = parts[1], parts[2], parts[3]
+            # A Telegram key contains a colon, so the button could not carry it.
+            wa_id = customer_key_for(order_id, wa_id)
             log("wa callback", action, order_id, mask(wa_id))
             if action == "seen":
                 clear_pending_order(order_id)
@@ -1400,18 +1417,36 @@ def all_cb(c):
                     pass
                 return
             if action == "ok":
-                set_order_status(order_id, "ok")
+                # One confirmation per order: the record is settled atomically
+                # and only the call that settled it sends anything.
+                settled = mark_delivered(order_id)
                 clear_pending_order(order_id)
-                send_buttons(wa_id, CONFIRM_TEXT)
-                bot.send_message(ADMIN, f"✅ تم الشحن — {order_id}")
-                # Every order transition redraws the panel, so the pinned panel
-                # never shows a state older than the last action.
-                send_admin_panel(f"✅ تم تأكيد طلب واتساب — {order_id}")
-                try:
-                    forget_card(order_id)
-                    repost_next_order(order_id)
-                except Exception as e:
-                    print("queue repost failed", mask_text(e, 120))
+                if settled:
+                    if is_tg(wa_id):
+                        send_buttons(wa_id, delivery_confirmation_text(order_id))
+                    else:
+                        # WhatsApp keeps the message it has always had.
+                        send_buttons(wa_id, CONFIRM_TEXT)
+                    bot.send_message(ADMIN, f"✅ تم الشحن — {order_id}")
+                    # Every order transition redraws the panel, so the pinned panel
+                    # never shows a state older than the last action.
+                    send_admin_panel(f"✅ تم تأكيد طلب واتساب — {order_id}")
+                    try:
+                        forget_card(order_id)
+                        repost_next_order(order_id)
+                    except Exception as e:
+                        print("queue repost failed", mask_text(e, 120))
+                elif order_status(order_id) is None:
+                    # An order older than the record (a restart trims it): there
+                    # are no facts to confirm, so nothing is invented.
+                    log("wa callback: no record for", order_id)
+                    bot.send_message(
+                        ADMIN,
+                        "⚠️ مفيش بيانات للطلب " + str(order_id)
+                        + " في السجل — العميل ماخدش تأكيد. ابعتهوله بإيدك.",
+                    )
+                else:
+                    log("wa callback ignored, order already settled", order_id)
             elif action == "no":
                 set_order_status(order_id, "no")
                 clear_pending_order(order_id)
@@ -2068,6 +2103,224 @@ REJECT_TEXT = (
     "راجع بيانات التحويل وابعتلنا تاني، أو كلّمنا على الدعم وهنساعدك 🙏\n\n"
     "للدعم المباشر: " + SUPPORT_LINK
 )
+
+# ---- the delivery confirmation -------------------------------------------
+# One short message when the order is marked delivered: the number he can
+# quote, the package, the id it went to, and the time. No internals, no
+# supplier, nothing about how the shop works.
+
+def clock_ar(dt=None):
+    """A time the way he writes it: 4:55 م."""
+    dt = dt or now_cairo()
+    hour = dt.hour % 12 or 12
+    return str(hour) + ":" + str(dt.minute).zfill(2) + (" ص" if dt.hour < 12 else " م")
+
+
+def delivery_confirmation_text(order_id):
+    with orders_lock:
+        rec = dict(orders.get(order_id) or {})
+    pkg = str(rec.get("pkg") or "-")
+    pid = str(rec.get("pubg") or "-")
+    return (
+        "✅ تم شحن طلبك\n"
+        "🆔 الطلب: " + str(order_id) + "\n"
+        "🎮 الباقة: " + pkg + "\n"
+        "🔢 ID اللاعب: " + pid + "\n"
+        "🕒 وقت التسليم: " + clock_ar() + "\n\n"
+        "لو ناقصك أي حاجة ابعتلنا هنا."
+    )
+
+
+def customer_key_for(order_id, fallback=""):
+    """The key a message to this order's customer needs.
+
+    A Telegram key carries a colon ("tg:12345") and the button data is split on
+    colons, so the button cannot carry it: the order record is the authority and
+    the button is only the fallback for a card posted before the record existed.
+    """
+    with orders_lock:
+        rec = orders.get(order_id) or {}
+    return str(rec.get("key") or fallback or "")
+
+
+def mark_delivered(order_id):
+    """Settle an order as delivered, once. True only for the call that wins.
+
+    The status is the guard that survives a restart and the timestamp is the
+    second one, so a double press, a redelivered callback or two workers
+    landing on the same order can only ever send one confirmation.
+    An order the record does not know is never settled from a button.
+    """
+    with orders_lock:
+        rec = orders.get(order_id)
+        if not rec:
+            return False
+        if rec.get("status") in ("ok", "no") or rec.get("delivered_at"):
+            return False
+        rec["status"] = "ok"
+        rec["delivered_at"] = int(time.time())
+        return True
+
+
+# ---- the late-delivery guarantee ------------------------------------------
+# The mechanism, not the promise: minutes counted from the moment the customer's
+# transfer was confirmed, only while the shop is open, and a customer line when
+# the threshold is passed. The compensation amount stays at zero until Samah
+# picks one - that money is his, not ours.
+def _env_flag(name, default="1"):
+    return os.environ.get(name, default).strip().lower() not in ("0", "false", "no")
+
+
+def _env_int(name, default):
+    try:
+        return int(str(os.environ.get(name, default)).strip())
+    except Exception:
+        return default
+
+
+LATE_GUARANTEE = _env_flag("LATE_GUARANTEE", "0")
+LATE_AFTER_MIN = max(1, _env_int("LATE_AFTER_MIN", 20))
+LATE_COMP_UC = max(0, _env_int("LATE_COMP_UC", 0))
+LATE_MAX_TRIES = 3
+OPEN_HOUR = 9
+CLOSE_HOUR = 23
+
+# What /health reports, so a deploy can be proved from outside: the code that
+# answers is the code that was pushed, not the code someone meant to push.
+BUILD_MARKER = "2026-12-22 delivery-confirm + late-rule"
+
+
+def open_minutes_between(start_ts, end_ts):
+    """Minutes that fall inside opening hours (09:00-23:00 Cairo).
+
+    Closed time never counts, so an order placed at 22:55 does not turn late
+    overnight: it picks up where it stopped when the shop opens at 09:00.
+    """
+    try:
+        start = datetime.fromtimestamp(float(start_ts), CAIRO_TZ)
+        end = datetime.fromtimestamp(float(end_ts), CAIRO_TZ)
+    except Exception:
+        return 0
+    if end <= start:
+        return 0
+    total = 0.0
+    day = start.date()
+    guard = 0
+    while day <= end.date() and guard < 400:
+        guard += 1
+        o_open = datetime(day.year, day.month, day.day, OPEN_HOUR, 0, tzinfo=CAIRO_TZ)
+        o_close = datetime(day.year, day.month, day.day, CLOSE_HOUR, 0, tzinfo=CAIRO_TZ)
+        lo = max(start, o_open)
+        hi = min(end, o_close)
+        if hi > lo:
+            total += (hi - lo).total_seconds()
+        day += timedelta(days=1)
+    return int(total // 60)
+
+
+def late_notice_text(order_id):
+    """The one line the customer gets when the shop is late."""
+    body = ("⏱️ طلبك رقم " + str(order_id) + " اتأخر عن الوقت اللي وعدناك بيه، "
+            "وآسفين على ده. شغالين عليه دلوقتي.")
+    if LATE_COMP_UC > 0:
+        body += "\n🎁 وهنضيفلك " + str(LATE_COMP_UC) + " شدة هدية على الطلب."
+    return body
+
+
+def late_admin_text(order_id, minutes, pkg):
+    body = ("⏱️ الطلب " + str(order_id) + " اتأخر — " + str(minutes)
+            + " دقيقة من غير تسليم (🎮 " + str(pkg) + ").\n"
+            "العميل اتبعتله سطر التأخير.")
+    if LATE_COMP_UC > 0:
+        body += "\n⚖️ الضمان: زوّد " + str(LATE_COMP_UC) + " شدة هدية على الطلب ده."
+    return body
+
+
+def claim_late(order_id, now):
+    """Mark the order late, once. True only for the call that wins."""
+    with orders_lock:
+        rec = orders.get(order_id)
+        if not rec:
+            return False
+        if rec.get("status") in ("ok", "no"):
+            return False
+        if rec.get("late") or int(rec.get("late_tries") or 0) >= LATE_MAX_TRIES:
+            return False
+        rec["late"] = int(now)
+        return True
+
+
+def release_late(order_id):
+    """The line did not go out: let the next pass try again, a few times."""
+    with orders_lock:
+        rec = orders.get(order_id)
+        if not rec:
+            return
+        rec["late"] = 0
+        rec["late_tries"] = int(rec.get("late_tries") or 0) + 1
+
+
+def tick_late(now=None):
+    """One pass of the late rule. Returns the orders it told the customer about."""
+    now = time.time() if now is None else now
+    if not LATE_GUARANTEE:
+        return []
+    try:
+        closed = get_closure_status()[0]
+    except Exception:
+        closed = False
+    if closed:
+        # Nothing is sent while the shop is shut - not at night, not in a
+        # prayer pause, not in maintenance. The clock keeps the time.
+        return []
+    with orders_lock:
+        items = [(oid, dict(rec)) for oid, rec in orders.items()]
+    told = []
+    for order_id, rec in items:
+        if rec.get("status") in ("ok", "no") or rec.get("late"):
+            continue
+        paid_at = rec.get("paid_at")
+        key = str(rec.get("key") or "")
+        if not paid_at or not key:
+            continue
+        minutes = open_minutes_between(paid_at, now)
+        if minutes < LATE_AFTER_MIN:
+            continue
+        if not claim_late(order_id, now):
+            continue
+        try:
+            res = send_text(key, late_notice_text(order_id))
+        except Exception as e:
+            print("late notice failed", mask_text(e, 120))
+            release_late(order_id)
+            continue
+        if is_tg(key):
+            # Telegram hands back the message; nothing means it did not go out.
+            went = res is not None
+        else:
+            went = getattr(res, "status_code", 200) < 300
+        if not went:
+            print("late notice not delivered", order_id)
+            release_late(order_id)
+            continue
+        try:
+            bot.send_message(ADMIN, late_admin_text(order_id, minutes, rec.get("pkg") or "-"))
+        except Exception as e:
+            print("late admin line failed", mask_text(e, 120))
+        log("late notice sent", order_id, minutes, "min")
+        told.append(order_id)
+    return told
+
+
+def late_loop():
+    tick = threading.Event()
+    while True:
+        tick.wait(60)
+        try:
+            tick_late()
+        except Exception as e:
+            print("late loop error", mask_text(e))
+
 # ---------------------------------------------------------------- helpers
 
 def log(*a):
@@ -2271,7 +2524,9 @@ def send_text(wa_id, body):
         except Exception as e:
             print("tg send failed", mask_text(e, 120))
             return None
-    graph_post(
+    # The response goes back to the caller so a send that failed can be told
+    # apart from one that went out: every caller that ignores it is unchanged.
+    return graph_post(
         {
             "messaging_product": "whatsapp",
             "to": wa_id,
@@ -3472,6 +3727,8 @@ def health():
         "tesseract_langs": tesseract_langs(),
         "configured": bool(WA_TOKEN and WA_PHONE_ID),
         "telegram_polling": POLL_TELEGRAM,
+        "build": BUILD_MARKER,
+        "late_guarantee": bool(LATE_GUARANTEE),
         "signature_enforced": bool(WA_APP_SECRET),
         "bot_enabled": state.get("bot_enabled"),
         "auto_mode": state.get("auto_mode"),
@@ -3524,6 +3781,57 @@ def lookup_probe():
     status, name = lookup_player_name(pid)
     return {"ok": True, "status": status, "name": name,
             "ms": int((time.time() - started) * 1000)}
+
+
+@app.get("/delivery-probe")
+def delivery_probe():
+    """Prove on the deployed service that a Telegram order's confirmation goes
+    to the customer's chat. Guarded like /lookup-probe: a token derived from
+    APP_SECRET, useless without it.
+
+    It builds one throwaway order with a Telegram key, settles it through the
+    same functions the button uses, sends the real confirmation to the admin's
+    own chat, and removes the record so nothing is left behind. It cannot press
+    a real button - it proves the handler's side of it.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"delivery-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    order_id = "TEST-" + time.strftime("%H%M%S")
+    key = TG_PREFIX + str(ADMIN)
+    with orders_lock:
+        orders[order_id] = {"status": "open", "pkg": "60UC", "pubg": "5123456789",
+                            "wa": mask(key), "amount": 55, "ts": time.strftime("%H:%M"),
+                            "key": key, "paid_at": int(time.time())}
+    try:
+        resolved = customer_key_for(order_id)
+        first = mark_delivered(order_id)
+        second = mark_delivered(order_id)
+        text = delivery_confirmation_text(order_id)
+        marker = None
+        try:
+            marker = bot.send_message(ADMIN, "🧪 اختبار الإصلاح — مش طلب حقيقي، تجاهل الرسالة اللي بعدها")
+        except Exception as e:
+            print("probe marker failed", mask_text(e, 120))
+        sent = None
+        try:
+            sent = send_buttons(resolved, text)
+        except Exception as e:
+            print("probe send failed", mask_text(e, 120))
+        # What the button used to hand the handler, split the way it is split:
+        # "tg" - which is the bug this fixes. Shown here so the fix is visible.
+        old_key = ("wa:ok:" + str(order_id) + ":tg:" + str(ADMIN)).split(":")[3]
+        return {"ok": True, "order": order_id, "key": resolved,
+                "chat_id": tg_chat_id(resolved),
+                "old_key_would_be": old_key,
+                "settled_once": first, "settled_twice": second,
+                "marker_sent": marker is not None, "confirmation_sent": sent is not None,
+                "text": text}
+    finally:
+        with orders_lock:
+            orders.pop(order_id, None)
 
 
 @app.get("/webhook")
@@ -3666,6 +3974,9 @@ if os.environ.get("WA_REMINDERS", "1").strip().lower() not in ("0", "false", "no
 
 if os.environ.get("WA_QUIET_ALERT", "1").strip().lower() not in ("0", "false", "no"):
     threading.Thread(target=quiet_alert_loop, daemon=True).start()
+
+if LATE_GUARANTEE:
+    threading.Thread(target=late_loop, daemon=True).start()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
