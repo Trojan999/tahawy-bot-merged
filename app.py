@@ -1162,7 +1162,7 @@ def tg_ask_id_confirm(uid, chat_id, pid):
     status, game_name = "unknown", None
     if WA_NAME_LOOKUP:
         try:
-            status, game_name = lookup_player_name(pid)
+            status, game_name = lookup_player_name(pid, "tg:" + str(chat_id))
         except Exception as e:
             print("tg lookup failed", mask_text(e, 120))
     if status == "invalid":
@@ -2142,8 +2142,14 @@ def is_test_number(wa_id):
 # the caller falls back to reading the number back to the customer.
 WA_NAME_LOOKUP = os.environ.get("WA_NAME_LOOKUP", "1").strip().lower() not in ("0", "false", "no")
 WA_LOOKUP_URL = "https://api.g2bulk.com/v1/games/checkPlayerId"
-WA_LOOKUP_TIMEOUT = float(os.environ.get("WA_LOOKUP_TIMEOUT", "4.5") or 4.5)
+WA_LOOKUP_TIMEOUT = float(os.environ.get("WA_LOOKUP_TIMEOUT", "10") or 10)
 WA_LOOKUP_TTL = int(os.environ.get("WA_LOOKUP_TTL", "600") or 600)
+# The supplier answers in well under a second when it is healthy. It has been
+# seen to stall on a real order, and a 4.5s cap turned that stall into "no
+# name": the customer got the read-back instead of the name check. One attempt
+# now gets a generous budget, and a second try only happens when the first one
+# failed fast, so a slow supplier costs the customer one wait, not two.
+WA_LOOKUP_UA = "TAHAWY-STORE-bot/1.0 (+https://tahawy-bot-merged.onrender.com)"
 
 _name_cache = {}
 _name_cache_lock = threading.Lock()
@@ -2168,17 +2174,29 @@ def _cache_put(pid, status, name):
         _name_cache[pid] = (time.time(), status, name)
 
 
-def lookup_player_name(pid):
+def lookup_player_name(pid, key=""):
     """('valid', name) | ('invalid', None) | ('error', None)."""
     cached = _cache_get(pid)
     if cached is not None:
         return cached
+    if is_tg(key):
+        # A slow supplier must not look like a dead bot: show that he is being
+        # checked on. Cosmetic only, and never allowed to break the lookup.
+        try:
+            cid = tg_chat_id(key)
+            if cid is not None:
+                bot.send_chat_action(cid, "typing")
+        except Exception:
+            pass
     body = {"game": "pubgm", "user_id": str(pid)}
     last = ("error", None)
     for attempt in (1, 2):
         t0 = time.time()
+        fast = False
         try:
-            r = requests.post(WA_LOOKUP_URL, json=body, timeout=WA_LOOKUP_TIMEOUT)
+            r = requests.post(WA_LOOKUP_URL, json=body, timeout=WA_LOOKUP_TIMEOUT,
+                              headers={"User-Agent": WA_LOOKUP_UA,
+                                       "Accept": "application/json"})
             ms = int((time.time() - t0) * 1000)
             # An id that does not exist comes back as HTTP 400 with a JSON body
             # {"valid":"invalid"}, not as a 200. Read the body on both.
@@ -2201,9 +2219,15 @@ def lookup_player_name(pid):
             else:
                 log("name lookup http", r.status_code, ms)
         except Exception as e:
-            log("name lookup failed", type(e).__name__)
-        if attempt == 1:
-            time.sleep(0.4)
+            fast = (time.time() - t0) < 2.0 and not isinstance(e, requests.exceptions.Timeout)
+            log("name lookup failed", type(e).__name__, int((time.time() - t0) * 1000))
+        # Retry only when the failure was quick and was not a timeout: a stall
+        # already spent the budget, and repeating it would just make the
+        # customer wait twice for the same silence.
+        if attempt == 1 and fast:
+            time.sleep(0.3)
+        else:
+            break
     return last
 
 
@@ -2663,7 +2687,7 @@ def ask_id_confirm(wa_id, s, pid):
     s.pop("pending_name", None)
     s["step"] = "confirm_id"
     if WA_NAME_LOOKUP and not s.get("no_lookup"):
-        status, game_name = lookup_player_name(pid)
+        status, game_name = lookup_player_name(pid, wa_id)
         if status == "invalid":
             # A wrong ID is worth stopping here: it cannot be topped up.
             s["pubg_pending"] = None
@@ -3445,6 +3469,27 @@ def ocr_probe():
     return {"ok": True, "amount": read.get("amount"), "package": read.get("package"),
             "reason": read.get("reason", ""), "elapsed": round(time.time() - started, 2),
             "tesseract": tesseract_version(), "langs": tesseract_langs()}
+
+
+@app.get("/lookup-probe")
+def lookup_probe():
+    """One player-name lookup on the deployed service, for diagnosis only.
+
+    Guarded by a token derived from APP_SECRET, so it needs no new secret and
+    is useless without one. It reads only: no session, no order, no message.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"lookup-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    pid = (request.args.get("pid") or "").strip()
+    if not pid.isdigit() or len(pid) < 6:
+        return {"ok": False, "error": "pid"}, 400
+    started = time.time()
+    status, name = lookup_player_name(pid)
+    return {"ok": True, "status": status, "name": name,
+            "ms": int((time.time() - started) * 1000)}
 
 
 @app.get("/webhook")
