@@ -232,8 +232,8 @@ STATE_PREFIX = "state:"
 
 
 WA_SESSION_FIELDS = ("step", "name", "pkg", "pubg", "pubg_pending", "id_confirmed",
-                     "amount", "amount_ok", "sender", "proof_type", "proof_media_id",
-                     "order_id", "ocr_amount", "ocr_package", "ts")
+                     "amount", "amount_ok", "sender", "sender_pending", "proof_type",
+                     "proof_media_id", "order_id", "ocr_amount", "ocr_package", "ts")
 WA_SESSION_PERSIST_MAX = 5
 WA_SESSION_IDLE_STEPS = ("menu", "done", "closed")
 # A customer on WhatsApp puts the phone down and comes back. Within this window
@@ -2531,6 +2531,9 @@ def resume_flow(wa_id, s, name="", confirm_tap=False):
     if step == "proof":
         send_payment_prompt(wa_id, s)
         return True
+    if step == "confirm_sender" and s.get("sender_pending"):
+        ask_sender_confirm(wa_id, s, str(s.get("sender_pending")))
+        return True
     if step == "sender":
         send_text(wa_id, "تمام ✅ اكتب رقم الموبايل اللي حوّلت منو 📱")
         return True
@@ -2607,6 +2610,109 @@ def get_session(wa_id, name=""):
             s = {"step": "menu", "name": name}
             wa_state[wa_id] = s
         return s
+
+
+def ask_sender_confirm(wa_id, s, sender):
+    """Show the number back and wait for a tap: one wrong digit here makes the
+    order impossible to match against the wallet."""
+    sender = str(sender or "").replace(" ", "")
+    s["sender_pending"] = sender
+    s["step"] = "confirm_sender"
+    send_buttons(
+        wa_id,
+        "هتحوّل من الرقم ده؟\n\n" + sender + "\n\n"
+        "راجعه كويس — لو فيه رقم غلط مش هنعرف نطابق التحويل.",
+        [("sndok", "✅ أيوه"), ("sndno", "❌ لأ، هكتبه تاني")],
+    )
+
+
+def finish_order(wa_id, s, sender, name=""):
+    """The one way an order is created. Nothing reaches this without the number
+    it was transferred from having been confirmed."""
+    s["sender"] = sender
+    s["step"] = "done"
+    order_id = next_order_id()
+    s["order_id"] = order_id
+    send_buttons(
+        wa_id,
+        "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍\n"
+        "🆔 رقم طلبك: " + str(order_id) + "\n"
+        + "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى",
+    )
+    history_line = customer_history_line(wa_id)
+    summary = (
+        "🆕 طلب جديد (واتساب)\n"
+        f"🆔 رقم الطلب: {order_id}\n"
+        f"🎮 الباقة: {s['pkg']}\n"
+        f"💰 السعر: {PRICE[s['pkg']]} جنيه\n"
+        f"🔢 ID اللاعب: {s['pubg']}\n"
+        + f"📱 الرقم اللي حوّل منه: {sender}\n"
+        f"💬 رقم الواتساب: {wa_id}"
+    )
+    # No empty label on the card: a line with nothing in it is noise on a
+    # card he reads on a phone.
+    if str(s.get("name") or "").strip():
+        summary += "\n👤 الاسم: " + str(s["name"]).strip()
+    if s.get("pending_name"):
+        summary += "\n🎮 الاسم في اللعبة: " + str(s["pending_name"])
+    if is_test_number(wa_id):
+        summary += "\n🧪 طلب تجريبي — رقم المالك: تم تخطي تأكيد الـ ID ومطابقة المبلغ"
+    else:
+        if WA_CONFIRM_ID:
+            if s.get("id_confirmed"):
+                summary += ("\n✅ العميل أكّد الاسم: " + str(s["pending_name"])) if s.get("pending_name") else "\n✅ العميل أكّد الـ ID بنفسه"
+            else:
+                summary += "\n⚠️ الـ ID مش متأكد من العميل"
+        if WA_RECEIPT_OCR and receipt_ocr is not None:
+            # Two independent verdicts, each from the picture: what the
+            # receipt says against what the order is. Neither claims to have
+            # verified the transfer - only what the image reads.
+            price = PRICE.get(s.get("pkg"))
+            seen_amount = s.get("ocr_amount")
+            if seen_amount is None:
+                summary += "\n⚠️ المبلغ غير مقروء من الاسكرين — راجع التحويل"
+            elif price is not None and int(seen_amount) == int(price):
+                summary += "\n✅ المبلغ مطابق: " + str(seen_amount) + " جنيه"
+            else:
+                summary += ("\n⚠️ المبلغ غير مطابق — الاسكرين بيقول " + str(seen_amount)
+                            + " والطلب " + str(price) + " جنيه")
+            seen_pkg = s.get("ocr_package")
+            # A package that is not in the price list is a misread, and a
+            # misread must stay silent rather than accuse the customer.
+            if seen_pkg and seen_pkg in PRICE and seen_pkg != s.get("pkg"):
+                summary += ("\n⚠️ الباقة في الاسكرين " + str(seen_pkg)
+                            + " والطلب " + str(s.get("pkg")))
+    with wa_orders_lock:
+        wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
+    paid = s.get("amount") if s.get("amount") is not None else PRICE[s["pkg"]]
+    record_order(order_id, s["pkg"], s["pubg"], wa_id, paid)
+    # Remember what he ordered with, off the request thread so the card is
+    # not held up by a Telegram upload.
+    try:
+        threading.Thread(target=lambda: customers_remember(wa_id, pid=s.get("pubg"), sender=sender),
+                         daemon=True).start()
+    except Exception as e:
+        print("customer memory thread failed", repr(e)[:120])
+    proof = s.get("proof")
+    if proof is None and s.get("proof_media_id"):
+        # restored session: the bytes do not ride on the panel, only the id
+        try:
+            proof, ctype2 = get_media(s["proof_media_id"])
+            if proof is not None:
+                s["proof"] = proof
+                s["proof_type"] = ctype2 or s.get("proof_type") or "image/jpeg"
+        except Exception as e:
+            print("proof refetch failed", mask_text(e, 120), flush=True)
+    summary += "\n" + history_line
+    if not COUNTER_TRUSTED:
+        summary += "\n⚠️ العدّاد مش مقروء — الرقم مؤقت"
+    remember_card(order_id, summary, proof, s.get("proof_type", "image/jpeg"), wa_id)
+    notify_admin(summary, proof, s.get("proof_type", "image/jpeg"),
+                 order_id=order_id, wa_id=wa_id)
+    # No panel redraw here on purpose: a redraw would land under the order and
+    # push it up the chat, which is how he misses one. The panel redraws when
+    # he acts, or at the next order transition.
+    return
 
 
 def handle_text(wa_id, text, name=""):
@@ -2696,89 +2802,20 @@ def handle_text(wa_id, text, name=""):
         if not sender.isdigit() or not (9 <= len(sender) <= 15):
             send_text(wa_id, "اكتب رقم الموبايل اللي حوّلت منه (أرقام بس) 📱")
             return
-        s["sender"] = sender
-        s["step"] = "done"
-        order_id = next_order_id()
-        s["order_id"] = order_id
-        send_buttons(
-            wa_id,
-            "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍\n"
-            "🆔 رقم طلبك: " + str(order_id) + "\n"
-            + "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى",
-        )
-        history_line = customer_history_line(wa_id)
-        summary = (
-            "🆕 طلب جديد (واتساب)\n"
-            f"🆔 رقم الطلب: {order_id}\n"
-            f"🎮 الباقة: {s['pkg']}\n"
-            f"💰 السعر: {PRICE[s['pkg']]} جنيه\n"
-            f"🔢 ID اللاعب: {s['pubg']}\n"
-            + f"📱 الرقم اللي حوّل منه: {sender}\n"
-            f"💬 رقم الواتساب: {wa_id}"
-        )
-        # No empty label on the card: a line with nothing in it is noise on a
-        # card he reads on a phone.
-        if str(s.get("name") or "").strip():
-            summary += "\n👤 الاسم: " + str(s["name"]).strip()
-        if s.get("pending_name"):
-            summary += "\n🎮 الاسم في اللعبة: " + str(s["pending_name"])
-        if is_test_number(wa_id):
-            summary += "\n🧪 طلب تجريبي — رقم المالك: تم تخطي تأكيد الـ ID ومطابقة المبلغ"
-        else:
-            if WA_CONFIRM_ID:
-                if s.get("id_confirmed"):
-                    summary += ("\n✅ العميل أكّد الاسم: " + str(s["pending_name"])) if s.get("pending_name") else "\n✅ العميل أكّد الـ ID بنفسه"
-                else:
-                    summary += "\n⚠️ الـ ID مش متأكد من العميل"
-            if WA_RECEIPT_OCR and receipt_ocr is not None:
-                # Two independent verdicts, each from the picture: what the
-                # receipt says against what the order is. Neither claims to have
-                # verified the transfer - only what the image reads.
-                price = PRICE.get(s.get("pkg"))
-                seen_amount = s.get("ocr_amount")
-                if seen_amount is None:
-                    summary += "\n⚠️ المبلغ غير مقروء من الاسكرين — راجع التحويل"
-                elif price is not None and int(seen_amount) == int(price):
-                    summary += "\n✅ المبلغ مطابق: " + str(seen_amount) + " جنيه"
-                else:
-                    summary += ("\n⚠️ المبلغ غير مطابق — الاسكرين بيقول " + str(seen_amount)
-                                + " والطلب " + str(price) + " جنيه")
-                seen_pkg = s.get("ocr_package")
-                # A package that is not in the price list is a misread, and a
-                # misread must stay silent rather than accuse the customer.
-                if seen_pkg and seen_pkg in PRICE and seen_pkg != s.get("pkg"):
-                    summary += ("\n⚠️ الباقة في الاسكرين " + str(seen_pkg)
-                                + " والطلب " + str(s.get("pkg")))
-        with wa_orders_lock:
-            wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
-        paid = s.get("amount") if s.get("amount") is not None else PRICE[s["pkg"]]
-        record_order(order_id, s["pkg"], s["pubg"], wa_id, paid)
-        # Remember what he ordered with, off the request thread so the card is
-        # not held up by a Telegram upload.
-        try:
-            threading.Thread(target=lambda: customers_remember(wa_id, pid=s.get("pubg"), sender=sender),
-                             daemon=True).start()
-        except Exception as e:
-            print("customer memory thread failed", repr(e)[:120])
-        proof = s.get("proof")
-        if proof is None and s.get("proof_media_id"):
-            # restored session: the bytes do not ride on the panel, only the id
-            try:
-                proof, ctype2 = get_media(s["proof_media_id"])
-                if proof is not None:
-                    s["proof"] = proof
-                    s["proof_type"] = ctype2 or s.get("proof_type") or "image/jpeg"
-            except Exception as e:
-                print("proof refetch failed", mask_text(e, 120), flush=True)
-        summary += "\n" + history_line
-        if not COUNTER_TRUSTED:
-            summary += "\n⚠️ العدّاد مش مقروء — الرقم مؤقت"
-        remember_card(order_id, summary, proof, s.get("proof_type", "image/jpeg"), wa_id)
-        notify_admin(summary, proof, s.get("proof_type", "image/jpeg"),
-                     order_id=order_id, wa_id=wa_id)
-        # No panel redraw here on purpose: a redraw would land under the order and
-        # push it up the chat, which is how he misses one. The panel redraws when
-        # he acts, or at the next order transition.
+        ask_sender_confirm(wa_id, s, sender)
+        return
+
+    if s["step"] == "confirm_sender":
+        answer = low.replace(" ", "")
+        if answer in ("sndok", "1", "صح", "✅صح", "نعم", "ايوه", "أيوه", "yes", "y"):
+            finish_order(wa_id, s, str(s.get("sender_pending") or ""))
+            return
+        if answer in ("sndno", "2", "غلط", "❌غلط", "لا", "لأ", "no", "n"):
+            s["step"] = "sender"
+            s["sender_pending"] = None
+            send_text(wa_id, "تمام، اكتب الرقم تاني 👇")
+            return
+        ask_sender_confirm(wa_id, s, str(s.get("sender_pending") or ""))
         return
 
     if s["step"] == "support":
@@ -2958,6 +2995,15 @@ def _handle_message_inner(msg):
                 new_session(wa_id, name)
                 send_packages(wa_id)
             return
+        if rid in ("sndok", "sndno"):
+            sess = get_session(wa_id, name)
+            if rid == "sndok" and str(sess.get("sender_pending") or ""):
+                finish_order(wa_id, sess, str(sess.get("sender_pending")))
+            else:
+                sess["step"] = "sender"
+                sess["sender_pending"] = None
+                send_text(wa_id, "تمام، اكتب الرقم تاني 👇")
+            return
         if rid in ("lastid_yes", "lastid_no"):
             sess = get_session(wa_id, name)
             rec = customers_get(wa_id) or {}
@@ -2974,9 +3020,9 @@ def _handle_message_inner(msg):
             rec = customers_get(wa_id) or {}
             snd = str(rec.get("s") or "")
             if rid == "lastsnd_yes" and snd and sess.get("pubg"):
-                # Straight through the same validation the typed number gets.
-                sess["step"] = "sender"
-                handle_text(wa_id, snd, name)
+                # The offer was the confirmation: he tapped أيوه on the number
+                # itself, so asking again would be asking twice.
+                finish_order(wa_id, sess, snd)
             else:
                 sess["step"] = "sender"
                 send_text(wa_id, "تمام ✅ اكتب رقم الموبايل اللي حوّلت منو 📱")
