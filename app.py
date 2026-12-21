@@ -351,6 +351,195 @@ def record_order(order_id, pkg="", pubg="", wa_id="", amount=None):
         rec["ts"] = time.strftime("%H:%M")
 
 
+# ---------------------------------------------------------------- customers
+# What a returning customer ordered with last time. The panel carrier cannot
+# hold a directory - measured, it tops out around 25 customers - so the
+# directory lives as a JSON document in the admin chat. Telegram keeps the file,
+# so it survives deploys and spin-downs, and only its id rides in the panel.
+CUSTOMERS_MAX = 300
+CUSTOMERS_OFFER_DAYS = 180
+# Kill switch for the returning-customer offers: set WA_OFFER_LAST=0 in the
+# environment and every customer is asked to type, exactly as before.
+WA_OFFER_LAST = os.environ.get("WA_OFFER_LAST", "1").strip().lower() not in ("0", "false", "no")
+customers = {}
+customers_lock = threading.Lock()
+customers_doc = {"file_id": None, "msg_id": None}
+
+
+def customers_get(wa_id):
+    with customers_lock:
+        rec = customers.get(str(wa_id))
+        return dict(rec) if rec else None
+
+
+def customers_apply(d):
+    if not isinstance(d, dict):
+        return False
+    c = d.get("c")
+    if not isinstance(c, dict):
+        return False
+    with customers_lock:
+        for k, v in c.items():
+            if isinstance(v, dict):
+                customers[str(k)] = {kk: vv for kk, vv in v.items() if isinstance(kk, str)}
+    return True
+
+
+def customers_payload():
+    with customers_lock:
+        return {"v": 1,
+                "c": {k: {kk: vv for kk, vv in v.items() if vv} for k, v in customers.items()}}
+
+
+def customers_save():
+    """Upload the directory as a document in the admin chat, keep its id.
+
+    The pointer is written into the panel before the old copy is deleted, so a
+    crash in between can never leave the directory pointing at nothing.
+    """
+    try:
+        raw = json.dumps(customers_payload(), ensure_ascii=False,
+                         separators=(",", ":")).encode()
+    except Exception as e:
+        log("customers encode failed", repr(e)[:100])
+        return False
+    old_msg = customers_doc.get("msg_id")
+    try:
+        msg = _call_with_timeout(bot.send_document, ADMIN, ("customers.json", raw),
+                                 disable_notification=True)
+    except Exception as e:
+        log("customers save failed", repr(e)[:120])
+        return False
+    fid = getattr(getattr(msg, "document", None), "file_id", None)
+    if not fid:
+        log("customers save: telegram returned no file id")
+        return False
+    customers_doc["file_id"] = fid
+    customers_doc["msg_id"] = getattr(msg, "message_id", None)
+    try:
+        save_state_now()
+    except Exception as e:
+        log("customers pointer not saved", repr(e)[:100])
+    if old_msg and old_msg != customers_doc.get("msg_id"):
+        try:
+            bot.delete_message(ADMIN, old_msg)
+        except Exception:
+            pass
+    log("customers saved:", len(customers))
+    return True
+
+
+def customers_load():
+    """Read the directory back from Telegram. Called once after recovery."""
+    fid = customers_doc.get("file_id")
+    if not fid:
+        return False
+    try:
+        f = _call_with_timeout(bot.get_file, fid)
+        path = getattr(f, "file_path", None)
+        if not path:
+            log("customers load: no file path")
+            return False
+        r = requests.get("https://api.telegram.org/file/bot" + TOKEN + "/" + path, timeout=20)
+        if r.status_code >= 300:
+            log("customers download failed", r.status_code)
+            return False
+        ok = customers_apply(json.loads(r.content.decode("utf-8")))
+        log("customers loaded:", len(customers))
+        return ok
+    except Exception as e:
+        log("customers load failed", repr(e)[:120])
+        return False
+
+
+def customers_remember(wa_id, pid=None, sender=None):
+    """Remember what this number ordered with last time, then save."""
+    wa_id = str(wa_id or "")
+    if not wa_id:
+        return False
+    now = int(time.time())
+    with customers_lock:
+        rec = customers.setdefault(wa_id, {})
+        if pid:
+            rec["p"] = str(pid)
+            rec["pt"] = now
+        if sender:
+            rec["s"] = str(sender)
+            rec["st"] = now
+        rec["t"] = now
+        if len(customers) > CUSTOMERS_MAX:
+            keep = sorted(customers, key=lambda k: customers[k].get("t") or 0)
+            for k in keep[:len(customers) - CUSTOMERS_MAX]:
+                customers.pop(k, None)
+    return customers_save()
+
+
+def _age_text(ts):
+    try:
+        days = int((time.time() - int(ts)) // 86400)
+    except Exception:
+        return ""
+    if days <= 0:
+        return "النهاردة"
+    if days == 1:
+        return "امبارح"
+    if days == 2:
+        return "من يومين"
+    if days <= 10:
+        return "من " + str(days) + " أيام"
+    if days < 30:
+        return "من " + str(days) + " يوم"
+    months = days // 30
+    return "من شهر" if months == 1 else "من " + str(months) + " شهور"
+
+
+def _too_old(ts):
+    try:
+        return (time.time() - int(ts)) > CUSTOMERS_OFFER_DAYS * 86400
+    except Exception:
+        return True
+
+
+def offer_last_id(wa_id, s, pkg):
+    """Offer the id he used last time, with how old it is, as a question."""
+    if not WA_OFFER_LAST:
+        return False
+    rec = customers_get(wa_id) or {}
+    pid = str(rec.get("p") or "")
+    ts = rec.get("pt") or rec.get("t")
+    if not pid or _too_old(ts):
+        return False
+    s["step"] = "offer_id"
+    send_buttons(
+        wa_id,
+        "✅ اخترت " + str(pkg) + " — " + str(PRICE.get(pkg)) + " جنيه\n\n"
+        "الـ ID اللي استخدمته قبل كده:\n\n" + pid + "\n\n"
+        "آخر مرة: " + _age_text(ts) + "\n\nهو نفسه؟",
+        [("lastid_yes", "✅ أيوه"), ("lastid_no", "❌ لأ، هكتبه")],
+    )
+    return True
+
+
+def offer_last_sender(wa_id, s):
+    """Offer the number he transferred from last time, with its age."""
+    if not WA_OFFER_LAST:
+        return False
+    rec = customers_get(wa_id) or {}
+    snd = str(rec.get("s") or "")
+    ts = rec.get("st") or rec.get("t")
+    if not snd or _too_old(ts):
+        return False
+    s["step"] = "offer_sender"
+    send_buttons(
+        wa_id,
+        "تمام ✅ وصل الاسكرين\n\n"
+        "الرقم اللي حوّلت منو قبل كده:\n\n" + snd + "\n\n"
+        "آخر مرة: " + _age_text(ts) + "\n\nهو نفسه؟",
+        [("lastsnd_yes", "✅ أيوه"), ("lastsnd_no", "❌ لأ، هكتبه")],
+    )
+    return True
+
+
 def order_status(order_id):
     with orders_lock:
         return (orders.get(order_id) or {}).get("status")
@@ -401,6 +590,10 @@ def state_payload(level=0):
         # Order status, so a confirm button cannot fire twice - not even across
         # a restart.
         "orders": orders_part,
+        # Where the customer directory lives: a document in the admin chat.
+        "cust": {"f": customers_doc.get("file_id"), "m": customers_doc.get("msg_id")}
+        if customers_doc.get("file_id")
+        else {},
     }
 
 
@@ -443,6 +636,9 @@ def apply_state_payload(d):
             _unpack_wa_sessions(d["wa_sessions"])
         if isinstance(d.get("orders"), dict):
             _unpack_orders(d["orders"])
+        if isinstance(d.get("cust"), dict) and d["cust"].get("f"):
+            customers_doc["file_id"] = d["cust"]["f"]
+            customers_doc["msg_id"] = d["cust"].get("m")
         if isinstance(d.get("order_msgs"), list):
             ids = [int(x) for x in d["order_msgs"] if isinstance(x, int) or str(x).isdigit()]
             merged = list(state.get("admin_order_ids") or [])
@@ -2089,6 +2285,15 @@ def choose_package(wa_id, pkg, name=""):
     s = get_session(wa_id, name)
     s["pkg"] = pkg
     s["step"] = "player_id"
+    # A returning customer: offer the id he used last time, with its age, and
+    # let him tap. A new customer sees exactly the old flow.
+    if WA_CONFIRM_ID and not is_test_number(wa_id):
+        try:
+            if offer_last_id(wa_id, s, pkg):
+                return
+        except Exception as e:
+            print("last id offer failed", repr(e)[:120])
+            s["step"] = "player_id"
     # No interim "we are checking" line: the customer types the id and the next
     # thing he sees is the name itself.
     send_text(
@@ -2254,6 +2459,13 @@ def handle_text(wa_id, text, name=""):
             wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
         paid = s.get("amount") if s.get("amount") is not None else PRICE[s["pkg"]]
         record_order(order_id, s["pkg"], s["pubg"], wa_id, paid)
+        # Remember what he ordered with, off the request thread so the card is
+        # not held up by a Telegram upload.
+        try:
+            threading.Thread(target=lambda: customers_remember(wa_id, pid=s.get("pubg"), sender=sender),
+                             daemon=True).start()
+        except Exception as e:
+            print("customer memory thread failed", repr(e)[:120])
         proof = s.get("proof")
         if proof is None and s.get("proof_media_id"):
             # restored session: the bytes do not ride on the panel, only the id
@@ -2320,6 +2532,13 @@ def handle_image(wa_id, media_id, mime, name=""):
         s["ocr_reason"] = (read.get("reason") or "")[:120]
         log("receipt read:", read.get("amount"), read.get("package"), (read.get("reason") or "")[:60])
     s["step"] = "sender"
+    try:
+        if offer_last_sender(wa_id, s):
+            send_admin_panel("📸 وصل إثبات تحويل واتساب — في انتظار تأكيد رقم المُحوِّل")
+            return
+    except Exception as e:
+        print("last sender offer failed", repr(e)[:120])
+        s["step"] = "sender"
     send_text(wa_id, "تمام ✅ وصل الاسكرين\nدلوقتي اكتب الرقم اللي حوّلت منو 📱")
     # Redraw so this step reaches the panel, which is the only place a restart
     # can read it back from.
@@ -2440,6 +2659,29 @@ def _handle_message_inner(msg):
                 # Genuinely nothing to resume: start the order from the top.
                 new_session(wa_id, name)
                 send_packages(wa_id)
+            return
+        if rid in ("lastid_yes", "lastid_no"):
+            sess = get_session(wa_id, name)
+            rec = customers_get(wa_id) or {}
+            pid = str(rec.get("p") or "")
+            if rid == "lastid_yes" and pid and sess.get("pkg"):
+                # The lookup runs anyway: a stale id is caught by the name.
+                ask_id_confirm(wa_id, sess, pid)
+            else:
+                sess["step"] = "player_id"
+                send_text(wa_id, "اكتب ID اللاعب في ببجي.\nهتلاقيه في اللعبة: البروفايل ← ID")
+            return
+        if rid in ("lastsnd_yes", "lastsnd_no"):
+            sess = get_session(wa_id, name)
+            rec = customers_get(wa_id) or {}
+            snd = str(rec.get("s") or "")
+            if rid == "lastsnd_yes" and snd and sess.get("pubg"):
+                # Straight through the same validation the typed number gets.
+                sess["step"] = "sender"
+                handle_text(wa_id, snd, name)
+            else:
+                sess["step"] = "sender"
+                send_text(wa_id, "تمام ✅ اكتب رقم الموبايل اللي حوّلت منو 📱")
             return
         if rid.startswith("pkg:"):
             pkg = rid[4:]
@@ -2683,6 +2925,10 @@ def startup_panel_cleanup():
             time.sleep(RECOVERY_RETRY_WAIT)
     if status == "recovered":
         rlog("startup state recovery: OK - panel state applied")
+        try:
+            customers_load()
+        except Exception as e:
+            rlog("customer memory load crashed:", repr(e)[:160])
     elif status == "no_pin":
         rlog("startup state recovery: no pinned panel yet - running on defaults, nothing was overwritten")
     elif status == "no_state_line":
