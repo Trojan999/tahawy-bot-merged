@@ -1457,9 +1457,7 @@ def parse_test_numbers(raw):
 
 # Numbers exempt from the ID confirmation and the amount check, so the owner
 # can test the bot end to end. Comma-separated, any of the usual spellings.
-# Temporarily empty so the owner's own number exercises the name check. Put the
-# default back to 201204030139 when the test is over.
-WA_TEST_NUMBERS = parse_test_numbers(os.environ.get("WA_TEST_NUMBERS", ""))
+WA_TEST_NUMBERS = parse_test_numbers(os.environ.get("WA_TEST_NUMBERS", "201204030139"))
 
 
 def is_test_number(wa_id):
@@ -1687,14 +1685,46 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
         print("wa order notify failed", mask_text(e))
 
 
-def next_order_id():
+_issued_ids = set()
+
+
+def seed_issued_ids(ids):
+    """Remember ids we already handed out, so this process never repeats one."""
     with counter_lock:
-        counter["n"] += 1
-        n = counter["n"]
-    # Written through immediately: an order id handed out but lost in a crash
-    # would come back around and collide with the one already in his chat.
+        for i in ids:
+            if i:
+                _issued_ids.add(str(i))
+
+
+def next_order_id():
+    """Unique by construction: the id carries the millisecond it was issued.
+
+    Render's free filesystem is wiped on every deploy, restart and spin-down, so
+    a stored counter cannot be trusted to survive. A timestamp cannot collide
+    with an id issued before a wipe, and the in-process set stops a repeat
+    inside the same millisecond.
+    """
+    base = now_cairo()
+    with counter_lock:
+        for step in range(200):
+            candidate = "WA-" + (base + timedelta(milliseconds=step)).strftime("%m%d-%H%M%S%f")[:-3]
+            if candidate not in _issued_ids:
+                _issued_ids.add(candidate)
+                counter["n"] += 1
+                break
+        else:
+            candidate = "WA-" + base.strftime("%m%d-%H%M%S%f")[:-3] + "-" + uuid.uuid4().hex[:4]
+            _issued_ids.add(candidate)
+            counter["n"] += 1
     save_bot_state()
-    return f"WA-{n:04d}"
+    return candidate
+
+
+# Whatever the panel or the order log already knows must never be reissued.
+try:
+    seed_issued_ids(list(orders.keys()))
+except Exception as e:
+    print("issued id seed failed", repr(e)[:120])
 
 
 # ---------------------------------------------------------------- conversation
