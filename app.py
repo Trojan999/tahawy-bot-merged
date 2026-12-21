@@ -382,12 +382,18 @@ def customers_apply(d):
         for k, v in c.items():
             if isinstance(v, dict):
                 customers[str(k)] = {kk: vv for kk, vv in v.items() if isinstance(kk, str)}
+    try:
+        if d.get("n"):
+            counter["n"] = max(int(counter.get("n") or 0), int(d["n"]))
+    except Exception:
+        pass
     return True
 
 
 def customers_payload():
     with customers_lock:
         return {"v": 1,
+                "n": int(counter.get("n") or 0),
                 "c": {k: {kk: vv for kk, vv in v.items() if vv} for k, v in customers.items()}}
 
 
@@ -1641,6 +1647,11 @@ seen = []
 # Ids recovered from the panel, kept as their last ten characters.
 seen_tails = set()
 seen_lock = threading.Lock()
+ORDER_START = 1001
+# False only when the panel could not be read at boot: then anything numeric
+# could repeat a number already printed, so the ids change shape instead.
+COUNTER_TRUSTED = True
+_counter_warned = {"done": False}
 counter = {"n": 0}
 counter_lock = threading.Lock()
 if "_PENDING_COUNTER" in globals():
@@ -2124,28 +2135,78 @@ def seed_issued_ids(ids):
                 _issued_ids.add(str(i))
 
 
-def next_order_id():
-    """Unique by construction: the id carries the millisecond it was issued.
+def counter_boot(recovery_status):
+    """Settle the order counter before this process hands out a number.
 
-    Render's free filesystem is wiped on every deploy, restart and spin-down, so
-    a stored counter cannot be trusted to survive. A timestamp cannot collide
-    with an id issued before a wipe, and the in-process set stops a repeat
-    inside the same millisecond.
+    Three sources, highest wins: the panel carrier, the store file in the admin
+    chat, and the highest number among the carried orders. A wiped filesystem
+    cannot lower it, because none of those live on the filesystem.
     """
-    base = now_cairo()
-    with counter_lock:
-        for step in range(200):
-            candidate = "WA-" + (base + timedelta(milliseconds=step)).strftime("%m%d-%H%M%S%f")[:-3]
-            if candidate not in _issued_ids:
-                _issued_ids.add(candidate)
-                counter["n"] += 1
-                break
-        else:
-            candidate = "WA-" + base.strftime("%m%d-%H%M%S%f")[:-3] + "-" + uuid.uuid4().hex[:4]
+    global COUNTER_TRUSTED
+    vals = [int(counter.get("n") or 0)]
+    try:
+        with orders_lock:
+            for k in list(orders):
+                try:
+                    vals.append(int(str(k)))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    best = max(vals) if vals else 0
+    if recovery_status == "error":
+        # The panel could not be read at all: anything numeric could repeat a
+        # number already printed, so stop issuing numbers until it is readable.
+        COUNTER_TRUSTED = False
+        log("order counter unreadable - ids will be temporary until the panel is read")
+        return False
+    COUNTER_TRUSTED = True
+    counter["n"] = max(best, ORDER_START - 1)
+    log("order counter at boot:", counter["n"], "trusted")
+    return True
+
+
+def next_order_id():
+    """1001, 1002, 1003: a number the customer can repeat on the phone.
+
+    Never reused. The counter is durable in two places - the panel carrier,
+    rewritten after every customer message, and the store file in the admin
+    chat - and at boot the highest of those and of the carried orders wins.
+    """
+    if not COUNTER_TRUSTED:
+        # The counter could not be read: a number might repeat one already
+        # printed, so use a shape that cannot collide and say so on the card.
+        base = now_cairo()
+        with counter_lock:
+            candidate = "T-" + base.strftime("%m%d-%H%M%S")
+            step = 0
+            while candidate in _issued_ids:
+                step += 1
+                candidate = "T-" + base.strftime("%m%d-%H%M%S") + "-" + str(step)
             _issued_ids.add(candidate)
-            counter["n"] += 1
+        if not _counter_warned["done"]:
+            _counter_warned["done"] = True
+            try:
+                bot.send_message(
+                    ADMIN,
+                    "⚠️ عدّاد أرقام الطلبات مش مقروء.\n"
+                    "الأرقام هتطلع مؤقتة (T-...) لحد ما البوت يقرأ اللوحة تاني، "
+                    "عشان ما نكررش رقم طلب قديم.",
+                )
+            except Exception:
+                pass
+        return candidate
+    with counter_lock:
+        n = int(counter.get("n") or 0)
+        if n < ORDER_START - 1:
+            n = ORDER_START - 1
+        n += 1
+        while str(n) in _issued_ids:
+            n += 1
+        counter["n"] = n
+        _issued_ids.add(str(n))
     save_bot_state()
-    return candidate
+    return str(n)
 
 
 # Whatever the panel or the order log already knows must never be reissued.
@@ -2411,7 +2472,8 @@ def handle_text(wa_id, text, name=""):
         send_buttons(
             wa_id,
             "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍\n"
-            "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى",
+            "🆔 رقم طلبك: " + str(order_id) + "\n"
+            + "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى",
         )
         summary = (
             "🆕 طلب جديد (واتساب)\n"
@@ -2476,6 +2538,8 @@ def handle_text(wa_id, text, name=""):
                     s["proof_type"] = ctype2 or s.get("proof_type") or "image/jpeg"
             except Exception as e:
                 print("proof refetch failed", mask_text(e, 120), flush=True)
+        if not COUNTER_TRUSTED:
+            summary += "\n⚠️ العدّاد مش مقروء — الرقم مؤقت"
         notify_admin(summary, proof, s.get("proof_type", "image/jpeg"),
                      order_id=order_id, wa_id=wa_id)
         # No panel redraw here on purpose: a redraw would land under the order and
@@ -2936,6 +3000,12 @@ def startup_panel_cleanup():
     else:
         rlog("startup state recovery GAVE UP after", RECOVERY_ATTEMPTS,
              "attempts - running on defaults; the pinned panel was NOT read and the next panel redraw will overwrite its state line")
+    # The counter is settled before the first order of this process can be
+    # created: a number must never repeat one already printed.
+    try:
+        counter_boot(status)
+    except Exception as e:
+        rlog("order counter boot crashed:", repr(e)[:160])
     try:
         cleanup_panels()
         rlog("startup panel cleanup done")
