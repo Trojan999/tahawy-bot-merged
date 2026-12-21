@@ -2003,8 +2003,20 @@ def handle_text(wa_id, text, name=""):
         return
 
     if s["step"] == "amount":
-        amount = digits(t).replace(" ", "")
-        if not amount.isdigit() or not (1 <= int(amount) <= 100000):
+        # Free text: "40", "٤٠" and "40 جنيه" all mean 40.
+        found = re.findall(r"\d+", digits(t))
+        amount = found[0] if found else ""
+        if not amount or not (1 <= int(amount) <= 100000):
+            tries = int(s.get("amount_tries") or 0) + 1
+            s["amount_tries"] = tries
+            if tries >= 2:
+                # Do not trap him in a loop, and never assume it matched: the
+                # card says it could not read the amount.
+                s["amount"] = None
+                s["amount_ok"] = None
+                s["step"] = "sender"
+                send_text(wa_id, "مش قادر أقرا المبلغ 🙏 هنكمل، واكتب رقم الموبايل اللي حوّلت منو 📱")
+                return
             send_text(wa_id, "اكتب المبلغ بالأرقام بس (مثال: 40) 👇")
             return
         s["amount"] = int(amount)
@@ -2058,12 +2070,17 @@ def handle_text(wa_id, text, name=""):
                     summary += ("\n✅ العميل أكّد الاسم: " + str(s["pending_name"])) if s.get("pending_name") else "\n✅ العميل أكّد الـ ID بنفسه"
                 else:
                     summary += "\n⚠️ الـ ID مش متأكد من العميل"
-            if WA_CHECK_AMOUNT and s.get("amount") is not None:
-                if s.get("amount_ok"):
+            if WA_CHECK_AMOUNT:
+                # This compares what the customer says he sent against the price.
+                # It does not see the transfer, so it never claims to have
+                # verified anything - only مطابق or غير مطابق.
+                if s.get("amount") is None:
+                    summary += "\n⚠️ المبلغ غير مقروء — راجع التحويل"
+                elif s.get("amount_ok"):
                     summary += "\n✅ المبلغ مطابق: " + str(s.get("amount")) + " جنيه"
                 else:
-                    summary += ("\n🚩 المبلغ مش مطابق — حوّل " + str(s.get("amount"))
-                                + "، السعر " + str(PRICE.get(s.get("pkg"))) + " جنيه")
+                    summary += ("\n⚠️ المبلغ غير مطابق — حوّل " + str(s.get("amount"))
+                                + " والسعر " + str(PRICE.get(s.get("pkg"))) + " جنيه")
         with wa_orders_lock:
             wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
         paid = s.get("amount") if s.get("amount") is not None else PRICE[s["pkg"]]
