@@ -233,7 +233,7 @@ STATE_PREFIX = "state:"
 
 WA_SESSION_FIELDS = ("step", "name", "pkg", "pubg", "pubg_pending", "id_confirmed",
                      "amount", "amount_ok", "sender", "proof_type", "proof_media_id",
-                     "order_id")
+                     "order_id", "ocr_amount", "ocr_package")
 WA_SESSION_PERSIST_MAX = 3
 WA_SESSION_IDLE_STEPS = ("menu", "done", "closed")
 
@@ -588,6 +588,9 @@ def fmt_left(sec):
 
 WA_CONFIRM_ID = os.environ.get("WA_CONFIRM_ID", "1").strip().lower() not in ("0", "false", "no")
 WA_CHECK_AMOUNT = os.environ.get("WA_CHECK_AMOUNT", "1").strip().lower() not in ("0", "false", "no")
+# Read the amount and the package off the transfer screenshot itself. Needs
+# Tesseract in the image, so it is off unless the service has it.
+WA_RECEIPT_OCR = os.environ.get("WA_RECEIPT_OCR", "0").strip().lower() not in ("0", "false", "no")
 
 
 def customer_closed_text():
@@ -1361,6 +1364,13 @@ import hmac
 import hashlib
 import uuid
 import requests
+import subprocess
+
+try:
+    import receipt_ocr
+except Exception as _ocr_err:  # noqa: BLE001 - the native runtime has no tesseract
+    receipt_ocr = None
+    print("receipt_ocr unavailable:", repr(_ocr_err)[:120], flush=True)
 WA_TOKEN = os.environ.get("WHATSAPP_TOKEN", "").strip()
 WA_PHONE_ID = os.environ.get("PHONE_NUMBER_ID", "").strip()
 WA_VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "tahawy-verify-2026").strip()
@@ -2052,6 +2062,25 @@ def handle_text(wa_id, text, name=""):
                     summary += ("\n✅ العميل أكّد الاسم: " + str(s["pending_name"])) if s.get("pending_name") else "\n✅ العميل أكّد الـ ID بنفسه"
                 else:
                     summary += "\n⚠️ الـ ID مش متأكد من العميل"
+            if WA_RECEIPT_OCR and receipt_ocr is not None:
+                # Two independent verdicts, each from the picture: what the
+                # receipt says against what the order is. Neither claims to have
+                # verified the transfer - only what the image reads.
+                price = PRICE.get(s.get("pkg"))
+                seen_amount = s.get("ocr_amount")
+                if seen_amount is None:
+                    summary += "\n⚠️ المبلغ غير مقروء من الاسكرين — راجع التحويل"
+                elif price is not None and int(seen_amount) == int(price):
+                    summary += "\n✅ المبلغ مطابق: " + str(seen_amount) + " جنيه"
+                else:
+                    summary += ("\n⚠️ المبلغ غير مطابق — الاسكرين بيقول " + str(seen_amount)
+                                + " والطلب " + str(price) + " جنيه")
+                seen_pkg = s.get("ocr_package")
+                # A package that is not in the price list is a misread, and a
+                # misread must stay silent rather than accuse the customer.
+                if seen_pkg and seen_pkg in PRICE and seen_pkg != s.get("pkg"):
+                    summary += ("\n⚠️ الباقة في الاسكرين " + str(seen_pkg)
+                                + " والطلب " + str(s.get("pkg")))
         with wa_orders_lock:
             wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
         paid = s.get("amount") if s.get("amount") is not None else PRICE[s["pkg"]]
@@ -2109,8 +2138,17 @@ def handle_image(wa_id, media_id, mime, name=""):
     s["proof"] = body
     s["proof_media_id"] = media_id
     s["proof_type"] = ctype or mime or "image/jpeg"
-    # Nothing is asked about the amount: the customer sends the screenshot and
-    # the next thing the bot needs is the number he transferred from.
+    # Read the receipt while the picture is in hand: the card is built later, at
+    # the sender step, and nothing about the money is asked of the customer.
+    if WA_RECEIPT_OCR and receipt_ocr is not None:
+        try:
+            read = receipt_ocr.read_receipt(body)
+        except Exception as e:
+            read = {"amount": None, "package": None, "reason": repr(e)[:120]}
+        s["ocr_amount"] = read.get("amount")
+        s["ocr_package"] = read.get("package")
+        s["ocr_reason"] = (read.get("reason") or "")[:120]
+        log("receipt read:", read.get("amount"), read.get("package"), (read.get("reason") or "")[:60])
     s["step"] = "sender"
     send_text(wa_id, "تمام ✅ وصل الاسكرين\ndلوقتي اكتب الرقم اللي حوّلت منو 📱")
     # Redraw so this step reaches the panel, which is the only place a restart
@@ -2281,11 +2319,23 @@ def rss_mb():
         return 0
 
 
+def tesseract_version():
+    """Empty when the runtime has no Tesseract, so /health says which image it is."""
+    try:
+        out = subprocess.run([os.environ.get("TESSERACT_BIN", "tesseract"), "--version"],
+                             capture_output=True, text=True, timeout=5)
+        return (out.stdout or out.stderr or "").splitlines()[0][:40]
+    except Exception:
+        return ""
+
+
 @app.get("/health")
 def health():
     return {
         "ok": True,
         "memory_mb": rss_mb(),
+        "receipt_ocr": bool(WA_RECEIPT_OCR and receipt_ocr is not None),
+        "tesseract": tesseract_version(),
         "configured": bool(WA_TOKEN and WA_PHONE_ID),
         "telegram_polling": POLL_TELEGRAM,
         "signature_enforced": bool(WA_APP_SECRET),
