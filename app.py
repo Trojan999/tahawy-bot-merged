@@ -307,6 +307,7 @@ def _pack_orders():
                     "w": str(rec.get("wa", ""))[:8],
                     "a": rec.get("amount"),
                     "t": str(rec.get("ts", ""))[:5],
+                    "b": str(rec.get("who", ""))[:12],
                 }
             return out
     except Exception as e:
@@ -328,6 +329,7 @@ def _unpack_orders(packed):
                         "wa": val.get("w", ""),
                         "amount": val.get("a"),
                         "ts": val.get("t", ""),
+                        "who": val.get("b", ""),
                     }
                 else:
                     orders[oid] = {"status": val}
@@ -466,6 +468,7 @@ def customers_remember(wa_id, pid=None, sender=None):
     now = int(time.time())
     with customers_lock:
         rec = customers.setdefault(wa_id, {})
+        rec["n"] = int(rec.get("n") or 0) + 1
         if pid:
             rec["p"] = str(pid)
             rec["pt"] = now
@@ -478,6 +481,19 @@ def customers_remember(wa_id, pid=None, sender=None):
             for k in keep[:len(customers) - CUSTOMERS_MAX]:
                 customers.pop(k, None)
     return customers_save()
+
+
+def customer_history_line(wa_id):
+    """One plain line for the card. No judgement, no flags, no colours."""
+    rec = customers_get(wa_id) or {}
+    try:
+        done = int(rec.get("n") or 0)
+    except Exception:
+        done = 0
+    if done <= 0:
+        return "🧾 عميل جديد"
+    word = "أوردر" if done == 1 else "أوردرات"
+    return "🧾 عميل قديم — " + str(done) + " " + word + "، آخر مرة " + _age_text(rec.get("t"))
 
 
 def _age_text(ts):
@@ -1291,9 +1307,42 @@ def all_cb(c):
             send_admin_panel("تم إيقاف البوت نهائي 🔴")
             return
     if d.startswith("wa:"):
-        if uid != ADMIN:
-            return
         parts = d.split(":")
+        if len(parts) >= 3 and parts[1] == "take":
+            # Anyone working the shop can take an order; whoever takes it is
+            # named on the chat, and a second person is told who has it.
+            order_id = parts[2]
+            who = (getattr(c.from_user, "first_name", "") or "").strip() or "حد من الفريق"
+            if order_status(order_id) in ("ok", "no"):
+                try:
+                    bot.answer_callback_query(c.id, "الطلب ده اتقفل خلاص", show_alert=True)
+                except Exception:
+                    pass
+                return
+            cur = claim_of(order_id)
+            if cur and str(cur.get("uid")) != str(c.from_user.id):
+                try:
+                    bot.answer_callback_query(c.id, "الطلب ده مع " + str(cur.get("name")), show_alert=True)
+                    bot.send_message(ADMIN, "🙋 الطلب " + str(order_id) + " مع " + str(cur.get("name")) + " — مش متاح.")
+                except Exception:
+                    pass
+                return
+            claim_order(order_id, c.from_user.id, who)
+            try:
+                bot.answer_callback_query(c.id, "تمام، الطلب معاك")
+                bot.send_message(ADMIN, "🙋 الطلب " + str(order_id) + " ماسكه: " + who)
+            except Exception:
+                pass
+            return
+        if uid != ADMIN:
+            # A partner may only act on an order he took himself.
+            cur = claim_of(parts[2]) if len(parts) >= 3 else None
+            if not cur or str(cur.get("uid")) != str(uid):
+                try:
+                    bot.answer_callback_query(c.id, "الطلب ده مش بتاعك — دوس استلمت الأول", show_alert=True)
+                except Exception:
+                    pass
+                return
         if len(parts) >= 4:
             action, order_id, wa_id = parts[1], parts[2], parts[3]
             log("wa callback", action, order_id, mask(wa_id))
@@ -1723,6 +1772,36 @@ pending_lock = threading.Lock()
 # re-post is the same card, not a summary of it.
 wa_cards = {}
 wa_cards_lock = threading.Lock()
+# Who took each order. Kept on the order record too, so a restart does not hand
+# a claimed order to a second person.
+claims = {}
+claims_lock = threading.Lock()
+
+
+def claim_of(order_id):
+    with claims_lock:
+        c = claims.get(str(order_id))
+        if c:
+            return dict(c)
+    with orders_lock:
+        rec = orders.get(order_id) or {}
+    if rec.get("who"):
+        return {"uid": rec.get("who_id"), "name": rec.get("who"), "ts": 0}
+    return None
+
+
+def claim_order(order_id, uid, name):
+    """True when the order is now his. False when someone else has it."""
+    with claims_lock:
+        cur = claims.get(str(order_id))
+        if cur and str(cur.get("uid")) != str(uid):
+            return False
+        claims[str(order_id)] = {"uid": uid, "name": name, "ts": time.time()}
+    with orders_lock:
+        rec = orders.setdefault(order_id, {})
+        rec["who"] = name
+        rec["who_id"] = str(uid)
+    return True
 WA_CARDS_MAX = 8
 QUEUE_NUDGE_AFTER = 5 * 60
 
@@ -2261,6 +2340,9 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
         if order_id and wa_id:
             markup = types.InlineKeyboardMarkup()
             markup.add(
+                types.InlineKeyboardButton("🙋 استلمت", callback_data=f"wa:take:{order_id}"),
+            )
+            markup.add(
                 types.InlineKeyboardButton("✅ نعم تم الشحن", callback_data=f"wa:ok:{order_id}:{wa_id}"),
                 types.InlineKeyboardButton("❌ رفض", callback_data=f"wa:no:{order_id}:{wa_id}"),
             )
@@ -2649,6 +2731,7 @@ def handle_text(wa_id, text, name=""):
             "🆔 رقم طلبك: " + str(order_id) + "\n"
             + "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى",
         )
+        history_line = customer_history_line(wa_id)
         summary = (
             "🆕 طلب جديد (واتساب)\n"
             f"🆔 رقم الطلب: {order_id}\n"
@@ -2712,6 +2795,7 @@ def handle_text(wa_id, text, name=""):
                     s["proof_type"] = ctype2 or s.get("proof_type") or "image/jpeg"
             except Exception as e:
                 print("proof refetch failed", mask_text(e, 120), flush=True)
+        summary += "\n" + history_line
         if not COUNTER_TRUSTED:
             summary += "\n⚠️ العدّاد مش مقروء — الرقم مؤقت"
         remember_card(order_id, summary, proof, s.get("proof_type", "image/jpeg"), wa_id)
