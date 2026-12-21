@@ -840,7 +840,7 @@ def customer_closed_text():
 
 def send_closed_to_customer(cid):
     m = types.InlineKeyboardMarkup()
-    m.add(types.InlineKeyboardButton("🛟 التواصل مع الدعم", url=f"https://wa.me/20{MYNUM}"))
+    m.add(types.InlineKeyboardButton("🛟 التواصل مع الدعم", url=SUPPORT_LINK))
     m.add(types.InlineKeyboardButton("🔄 المحاولة مرة أخرى", callback_data="main"))
     try:
         bot.send_message(cid, customer_closed_text(), reply_markup=m)
@@ -2671,6 +2671,14 @@ def send_payment_prompt(wa_id, s):
         if send_photo_url(wa_id, BINANCE_PHOTO_URL, steps) is None:
             send_text(wa_id, steps)
         return
+    if is_tg(wa_id):
+        # Telegram has always shown the cash price list before the instruction;
+        # the id question already went out at the package tap, so it is not
+        # repeated here.
+        lines = ["💳 محفظة كاش 💳"]
+        for pkg, price in CASH.items():
+            lines.append(TG_PKG_EMOJI.get(pkg, "🎮") + " " + pkg + " ب " + str(price) + " جنيه")
+        send_text(wa_id, "\n".join(lines) + "\n")
     send_text(
         wa_id,
         f"💸 حوّل {PRICE[s['pkg']]} جنيه على محفظة فودافون كاش:\n{WA_WALLET}\n\n"
@@ -2864,12 +2872,22 @@ def finish_order(wa_id, s, sender, name=""):
     s["step"] = "done"
     order_id = next_order_id()
     s["order_id"] = order_id
-    send_buttons(
-        wa_id,
-        "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍\n"
-        "🆔 رقم طلبك: " + str(order_id) + "\n"
-        + "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى",
-    )
+    if is_tg(wa_id):
+        # Telegram keeps the two messages it has always sent here, word for
+        # word, buttons on the first one.
+        send_buttons(
+            wa_id,
+            "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍",
+            [("cmd:menu", "🔄 معاملة اخري"), ("cmd:support", "🛟 للشكوى والدعم")],
+        )
+        send_text(wa_id, "⏱️ الوقت المقدر من 1 الي 10 دقائق كحد اقصي ⏰")
+    else:
+        send_buttons(
+            wa_id,
+            "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍\n"
+            "🆔 رقم طلبك: " + str(order_id) + "\n"
+            + "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى",
+        )
     history_line = customer_history_line(wa_id)
     summary = (
         "🆕 طلب جديد (واتساب)\n"
@@ -3135,7 +3153,7 @@ def wa_send_closed(wa_id):
         if cid is None:
             return None
         m = types.InlineKeyboardMarkup()
-        m.add(types.InlineKeyboardButton("🛟 التواصل مع الدعم", url="https://wa.me/20" + MYNUM))
+        m.add(types.InlineKeyboardButton("🛟 التواصل مع الدعم", url=SUPPORT_LINK))
         m.add(types.InlineKeyboardButton("🔄 المحاولة مرة أخرى", callback_data="cmd:menu"))
         try:
             return bot.send_message(cid, body, reply_markup=m)
