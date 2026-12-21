@@ -2220,7 +2220,7 @@ def handle_image(wa_id, media_id, mime, name=""):
         s["ocr_reason"] = (read.get("reason") or "")[:120]
         log("receipt read:", read.get("amount"), read.get("package"), (read.get("reason") or "")[:60])
     s["step"] = "sender"
-    send_text(wa_id, "تمام ✅ وصل الاسكرين\ndلوقتي اكتب الرقم اللي حوّلت منو 📱")
+    send_text(wa_id, "تمام ✅ وصل الاسكرين\nدلوقتي اكتب الرقم اللي حوّلت منو 📱")
     # Redraw so this step reaches the panel, which is the only place a restart
     # can read it back from.
     send_admin_panel("📸 وصل إثبات تحويل واتساب — في انتظار رقم المُحوِّل")
