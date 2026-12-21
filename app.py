@@ -1772,11 +1772,14 @@ def send_buttons(wa_id, body, buttons=None):
 def support_intro(wa_id, name=""):
     s = get_session(wa_id, name)
     s["step"] = "support"
+    # The customer is already inside WhatsApp, so the number is named as the
+    # support line and never as "WhatsApp": otherwise it reads as if he is being
+    # sent to WhatsApp from WhatsApp, and he cannot tell who he is talking to.
     send_text(
         wa_id,
         "🛟 للشكوى والدعم\n\n"
-        "اكتب شكوتك هنا وهنراجعها في أسرع وقت 🙏\n\n"
-        "أو كلّمنا مباشرة على واتساب:\n" + SUPPORT_LINK,
+        "لو عندك مشكلة في طلب، اكتبها هنا وهنراجعها على طول.\n\n"
+        "ولو تحب تكلم حد من الفريق، ده رقم الدعم:\n" + SUPPORT_LINK,
     )
 
 
