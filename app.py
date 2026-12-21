@@ -2454,13 +2454,14 @@ def ocr_probe():
     raw = request.get_data() or b""
     if not raw:
         return {"ok": False, "error": "no image"}, 400
+    started = time.time()
     try:
         read = receipt_ocr.read_receipt(raw)
     except Exception as e:
-        return {"ok": False, "error": repr(e)[:160]}, 500
+        return {"ok": False, "error": repr(e)[:160], "elapsed": round(time.time() - started, 2)}, 500
     return {"ok": True, "amount": read.get("amount"), "package": read.get("package"),
-            "reason": read.get("reason", ""), "tesseract": tesseract_version(),
-            "langs": tesseract_langs()}
+            "reason": read.get("reason", ""), "elapsed": round(time.time() - started, 2),
+            "tesseract": tesseract_version(), "langs": tesseract_langs()}
 
 
 @app.get("/webhook")

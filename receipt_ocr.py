@@ -121,7 +121,10 @@ def read_receipt(image_bytes):
             path = fh.name
         best = None
         raw_parts = []
-        for psm in (4, 11, 6):
+        # One page pass is enough when it finds the number; the second only runs
+        # when the first found nothing. Each pass is a full Tesseract run and the
+        # free instance has a tenth of a core.
+        for psm in (4, 11):
             try:
                 words = _tesseract_tsv(path, psm)
             except Exception as e:
@@ -143,12 +146,11 @@ def read_receipt(image_bytes):
         # So the number it found is re-read from its own box, enlarged, digits
         # only, and the three readings vote.
         box = (cand["left"], cand["top"], cand["width"], cand["height"])
-        votes = [cand["value"]]
-        for psm in (7, 13):
-            v = _crop_read(path, box, psm)
-            if v is not None:
-                votes.append(v)
-        amount = max(set(votes), key=votes.count)
+        # The crop is the reading that fixes the page pass's mistakes on big bold
+        # digits (55 read as 99, 570 as 970), so it wins whenever it produced a
+        # number at all; the page value is the fallback.
+        cropped = _crop_read(path, box, 7)
+        amount = cropped if cropped is not None else cand["value"]
         return {"amount": amount, "package": best[1],
                 "raw": " ".join(raw_parts)[:400], "reason": ""}
     finally:
