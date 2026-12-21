@@ -1454,6 +1454,17 @@ def all_cb(c):
     if d == "done_number":
         send_admin(uid)
         return
+    if d == "tgid_ok":
+        if uid in data:
+            data[uid]["id_confirmed"] = True
+            show_payment_instructions(uid)
+        return
+    if d == "tgid_no":
+        if uid in data:
+            data[uid]["step"] = "id"
+            data[uid].pop("pending_name", None)
+            bot.send_message(cid, "ماشي، اكتب الـ ID تاني بالراحة 👇")
+        return
 
 @bot.message_handler(content_types=['text'])
 def txt_h(m):
@@ -1502,8 +1513,33 @@ def txt_h(m):
         bot.send_message(m.chat.id, "اختر من القائمة 👇👇", reply_markup=m2)
         return
     if st == "id":
-        data[uid]["pubg"] = m.text
-        show_payment_instructions(uid)
+        pid = (m.text or "").strip().replace(" ", "")
+        if not pid.isdigit() or not (6 <= len(pid) <= 15):
+            bot.send_message(m.chat.id, "الـ ID لازم يكون أرقام بس (من 6 لـ 15 رقم).\nاكتبه تاني 👇")
+            return
+        data[uid]["pubg"] = pid
+        data[uid]["step"] = "confirm_id"
+        status, game_name = "unknown", None
+        if WA_NAME_LOOKUP:
+            try:
+                status, game_name = lookup_player_name(pid)
+            except Exception as e:
+                print("tg lookup failed", mask_text(e, 120))
+        if status == "invalid":
+            data[uid]["pubg"] = None
+            data[uid]["step"] = "id"
+            bot.send_message(m.chat.id, "الـ ID ده مش موجود في ببجي ❌\nراجعه من البروفايل واكتبه تاني 👇")
+            return
+        m2 = types.InlineKeyboardMarkup()
+        m2.add(btn("✅ صح", "tgid_ok"), btn("❌ غلط", "tgid_no"))
+        if status == "valid" and game_name:
+            data[uid]["pending_name"] = game_name
+            bot.send_message(m.chat.id, "الاسم المسجل على الـ ID ده:\n\n" + game_name
+                             + "\n\nاسمك " + game_name + "؟", reply_markup=m2)
+        else:
+            bot.send_message(m.chat.id, "الـ ID اللي هتشحن عليه:\n\n" + " ".join(pid)
+                             + "\n\nراجعه كويس — لو فيه رقم غلط الشحن هيروح لحساب تاني.",
+                             reply_markup=m2)
         return
     if st == "sender":
         data[uid]["sender"] = m.text
@@ -1577,6 +1613,8 @@ def send_admin(uid):
     cap += "👤 الاسم: " + str(d.get("name", "-")) + "\n"
     cap += "🆔 اليوزر: " + un_txt + "\n"
     cap += "🔢 ID: " + str(d.get("pubg", "-")) + "\n"
+    if d.get("pending_name"):
+        cap += "🎮 الاسم في اللعبة: " + str(d["pending_name"]) + "\n"
     cap += "💳 الدفع: " + d["method"] + "\n"
     if d["method"] == "cash":
         cap += "📱 الرقم اللي حول منو: " + str(d.get("sender", "-")) + "\n"
@@ -2525,6 +2563,19 @@ def handle_text(wa_id, text, name=""):
         new_session(wa_id, name)
         send_packages(wa_id)
         return
+
+    if s["step"] == "offer_id":
+        typed = (t or "").replace(" ", "")
+        if typed.isdigit() and 6 <= len(typed) <= 15:
+            # He typed the id instead of tapping the offer: same confirmation.
+            ask_id_confirm(wa_id, s, typed)
+            return
+    if s["step"] == "offer_sender":
+        typed = (t or "").replace(" ", "")
+        if typed.isdigit() and 9 <= len(typed) <= 15:
+            s["step"] = "sender"
+            handle_text(wa_id, typed, name)
+            return
 
     if s["step"] == "menu":
         pkg = parse_package(t)
