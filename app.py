@@ -1323,12 +1323,22 @@ def all_cb(c):
                 # Every order transition redraws the panel, so the pinned panel
                 # never shows a state older than the last action.
                 send_admin_panel(f"✅ تم تأكيد طلب واتساب — {order_id}")
+                try:
+                    forget_card(order_id)
+                    repost_next_order(order_id)
+                except Exception as e:
+                    print("queue repost failed", mask_text(e, 120))
             elif action == "no":
                 set_order_status(order_id, "no")
                 clear_pending_order(order_id)
                 send_buttons(wa_id, REJECT_TEXT)
                 bot.send_message(ADMIN, f"❌ تم الرفض — {order_id}")
                 send_admin_panel(f"❌ تم رفض طلب واتساب — {order_id}")
+                try:
+                    forget_card(order_id)
+                    repost_next_order(order_id)
+                except Exception as e:
+                    print("queue repost failed", mask_text(e, 120))
             try:
                 bot.edit_message_reply_markup(ADMIN, c.message.message_id, reply_markup=None)
             except Exception as e:
@@ -1669,6 +1679,82 @@ pending_orders = {}
 pending_lock = threading.Lock()
 
 
+# ---- the queue of orders still waiting for a decision ---------------------
+# The cards stack in the admin chat, so the one whose turn it is gets re-posted
+# at the bottom whenever he settles another one. The card text is kept so the
+# re-post is the same card, not a summary of it.
+wa_cards = {}
+wa_cards_lock = threading.Lock()
+WA_CARDS_MAX = 8
+QUEUE_NUDGE_AFTER = 5 * 60
+
+
+def remember_card(order_id, text, proof=None, ptype="image/jpeg", wa_id=None):
+    with wa_cards_lock:
+        wa_cards[str(order_id)] = {"text": text, "proof": proof, "ptype": ptype,
+                                   "wa_id": wa_id, "ts": time.time()}
+        while len(wa_cards) > WA_CARDS_MAX:
+            oldest = min(wa_cards, key=lambda k: wa_cards[k].get("ts") or 0)
+            wa_cards.pop(oldest, None)
+
+
+def forget_card(order_id):
+    with wa_cards_lock:
+        wa_cards.pop(str(order_id), None)
+
+
+def pending_queue():
+    """Order ids still waiting for a decision, oldest first."""
+    try:
+        with orders_lock:
+            ids = [k for k in orders if orders[k].get("status") not in ("ok", "no")]
+    except Exception:
+        return []
+    return ids
+
+
+def queue_line():
+    q = pending_queue()
+    return ("\n📋 في الانتظار: " + str(len(q))) if len(q) > 1 else ""
+
+
+def repost_next_order(acted_id):
+    """Put the order whose turn it is back at the bottom of the chat.
+
+    Never the one he just acted on, and only when something is really waiting.
+    """
+    q = pending_queue()
+    if not q:
+        return False
+    nxt = q[0]
+    if str(nxt) == str(acted_id):
+        return False
+    with wa_cards_lock:
+        card = dict(wa_cards.get(str(nxt)) or {})
+    if not card:
+        # After a restart the full card is gone: rebuild the essentials from the
+        # order record rather than skipping the turn.
+        with orders_lock:
+            rec = dict(orders.get(nxt) or {})
+        if not rec:
+            return False
+        card = {"text": ("\U0001f195 طلب جديد (واتساب)\n"
+                         "\U0001f194 رقم الطلب: " + str(nxt) + "\n"
+                         "\U0001f3ae الباقة: " + str(rec.get("pkg") or "-") + "\n"
+                         "\U0001f4b0 السعر: " + str(rec.get("amount") or "-") + " جنيه\n"
+                         "\U0001f522 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
+                         "\U0001f4f1 الرقم اللي حوّل منه: " + str(rec.get("wa") or "-")),
+                "proof": None, "ptype": "image/jpeg", "wa_id": rec.get("wa_id")}
+    body = card["text"]
+    for line in body.split("\n"):
+        if line.startswith("\U0001f4cb في الانتظار"):
+            body = body.replace("\n" + line, "")
+    body = "\U0001f501 اللي عليه الدور دلوقتي: " + str(nxt) + "\n\n" + body + queue_line()
+    notify_admin(body, card.get("proof"), card.get("ptype") or "image/jpeg",
+                 order_id=nxt, wa_id=card.get("wa_id"), register=False)
+    return True
+
+
 def register_pending_order(order_id, wa_id):
     with pending_lock:
         now = time.time()
@@ -1717,11 +1803,45 @@ def send_order_reminder(order_id, rec, waited, last):
         print("order reminder failed", mask_text(e))
 
 
+def send_queue_nudge(order_id, rec):
+    info = wa_orders.get(order_id) or {}
+    with orders_lock:
+        stored = dict(orders.get(order_id) or {})
+    pkg = info.get("pkg") or stored.get("pkg") or "-"
+    try:
+        bot.send_message(
+            ADMIN,
+            "⏰ الطلب " + str(order_id) + " مستني قرارك من 5 دقايق — 🎮 " + str(pkg),
+        )
+    except Exception as e:
+        print("queue nudge failed", mask_text(e, 120))
+
+
 def tick_reminders(now=None):
     """One pass: re-alert every order still waiting, then stop when told to."""
     now = time.time() if now is None else now
     with pending_lock:
         items = list(pending_orders.items())
+    # The five-minute nudge: one line, once per order, and only while the shop
+    # is open - the same quiet hours the other alerts respect.
+    try:
+        closed = get_closure_status()[0]
+    except Exception:
+        closed = False
+    for order_id, rec in items:
+        if rec.get("nudged"):
+            continue
+        if order_status(order_id) in ("ok", "no"):
+            continue
+        if now - rec["since"] < QUEUE_NUDGE_AFTER:
+            continue
+        if closed:
+            continue
+        send_queue_nudge(order_id, rec)
+        with pending_lock:
+            r = pending_orders.get(order_id)
+            if r is not None:
+                r["nudged"] = True
     for order_id, rec in items:
         if rec.get("done"):
             continue
@@ -2095,7 +2215,8 @@ def get_media(media_id):
         return None, None
 
 
-def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id=None):
+def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id=None,
+                 register=True):
     """Post the WhatsApp order into the admin chat the panel lives in."""
     try:
         markup = None
@@ -2105,6 +2226,8 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
                 types.InlineKeyboardButton("✅ نعم تم الشحن", callback_data=f"wa:ok:{order_id}:{wa_id}"),
                 types.InlineKeyboardButton("❌ رفض", callback_data=f"wa:no:{order_id}:{wa_id}"),
             )
+        if register:
+            text = text + queue_line()
         sent = None
         if photo:
             try:
@@ -2118,7 +2241,7 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
         if sent is not None and getattr(sent, "message_id", None):
             state["admin_order_ids"].append(sent.message_id)
             save_order_ids()
-        if order_id and wa_id:
+        if order_id and wa_id and register:
             register_pending_order(order_id, wa_id)
     except Exception as e:
         print("wa order notify failed", mask_text(e))
@@ -2540,6 +2663,7 @@ def handle_text(wa_id, text, name=""):
                 print("proof refetch failed", mask_text(e, 120), flush=True)
         if not COUNTER_TRUSTED:
             summary += "\n⚠️ العدّاد مش مقروء — الرقم مؤقت"
+        remember_card(order_id, summary, proof, s.get("proof_type", "image/jpeg"), wa_id)
         notify_admin(summary, proof, s.get("proof_type", "image/jpeg"),
                      order_id=order_id, wa_id=wa_id)
         # No panel redraw here on purpose: a redraw would land under the order and
