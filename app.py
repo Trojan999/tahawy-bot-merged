@@ -333,6 +333,10 @@ def _unpack_orders(packed):
 
 def record_order(order_id, pkg="", pubg="", wa_id="", amount=None):
     """Open an order and keep what the shop needs to answer questions later."""
+    try:
+        note_activity()
+    except Exception:
+        pass
     with orders_lock:
         rec = orders.setdefault(order_id, {})
         rec["status"] = rec.get("status") or "open"
@@ -1484,6 +1488,72 @@ def tick_reminders(now=None):
                     r["done"] = True
 
 
+# ---- quiet alert ----------------------------------------------------------
+# If the shop is open, the bot is taking orders automatically, and nothing has
+# come in for three hours, that is worth one message. It fires once per quiet
+# stretch, never at night, never in manual mode, and any order or inbound
+# message resets it.
+QUIET_ALERT_AFTER = 3 * 3600
+quiet_state = {"last_activity": time.time(), "alerted": False}
+quiet_lock = threading.Lock()
+
+
+def note_activity():
+    """Any order or any inbound customer message counts as the shop working."""
+    with quiet_lock:
+        quiet_state["last_activity"] = time.time()
+        quiet_state["alerted"] = False
+
+
+def quiet_alert_text(hours):
+    return ("⏰ مفيش أوردر جديد من " + str(hours) + " ساعات\n"
+            "المتجر فاتح والبوت شغال، يعني ده مش وقت مقفول.\n"
+            "يبقى محتاج تتأكد إن رسايل الواتساب واصلة.")
+
+
+def should_quiet_alert(now=None):
+    """(should_send, hours) for the current moment."""
+    now = time.time() if now is None else now
+    if not state.get("bot_enabled") or not state.get("auto_mode"):
+        return False, 0
+    closed, reason, left, prayer = get_closure_status()
+    if closed:
+        return False, 0
+    with quiet_lock:
+        idle = now - quiet_state["last_activity"]
+        already = quiet_state["alerted"]
+    if idle < QUIET_ALERT_AFTER or already:
+        return False, 0
+    return True, int(idle // 3600)
+
+
+def quiet_alert_tick(now=None):
+    should, hours = should_quiet_alert(now)
+    if not should:
+        return False
+    with quiet_lock:
+        quiet_state["alerted"] = True
+    try:
+        bot.send_message(ADMIN, quiet_alert_text(hours))
+        log("quiet alert sent:", hours, "hours idle")
+    except Exception as e:
+        print("quiet alert send failed", mask_text(e))
+        with quiet_lock:
+            quiet_state["alerted"] = False
+        return False
+    return True
+
+
+def quiet_alert_loop():
+    tick = threading.Event()
+    while True:
+        tick.wait(300)
+        try:
+            quiet_alert_tick()
+        except Exception as e:
+            print("quiet alert loop error", mask_text(e))
+
+
 def reminder_loop():
     # threading.Event().wait rather than time.sleep: a test that stubs sleep
     # must not turn this into a busy loop.
@@ -2220,6 +2290,12 @@ def _handle_message_inner(msg):
     except Exception as e:
         print("wa closure check failed", e)
 
+    # A customer talking to the bot is the shop working, whatever he sends.
+    try:
+        note_activity()
+    except Exception:
+        pass
+
     if mtype == "text":
         handle_text(wa_id, (msg.get("text") or {}).get("body", ""), name)
     elif mtype == "image":
@@ -2514,6 +2590,9 @@ threading.Thread(target=startup_panel_cleanup, daemon=True).start()
 
 if os.environ.get("WA_REMINDERS", "1").strip().lower() not in ("0", "false", "no"):
     threading.Thread(target=reminder_loop, daemon=True).start()
+
+if os.environ.get("WA_QUIET_ALERT", "1").strip().lower() not in ("0", "false", "no"):
+    threading.Thread(target=quiet_alert_loop, daemon=True).start()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
