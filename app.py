@@ -233,9 +233,13 @@ STATE_PREFIX = "state:"
 
 WA_SESSION_FIELDS = ("step", "name", "pkg", "pubg", "pubg_pending", "id_confirmed",
                      "amount", "amount_ok", "sender", "proof_type", "proof_media_id",
-                     "order_id", "ocr_amount", "ocr_package")
-WA_SESSION_PERSIST_MAX = 3
+                     "order_id", "ocr_amount", "ocr_package", "ts")
+WA_SESSION_PERSIST_MAX = 5
 WA_SESSION_IDLE_STEPS = ("menu", "done", "closed")
+# A customer on WhatsApp puts the phone down and comes back. Within this window
+# he resumes exactly where he stopped, across a deploy too; past it the order
+# starts fresh, because the screenshot and the price may have moved.
+WA_SESSION_TTL_MIN = 30
 
 
 def _pack_wa_sessions():
@@ -280,7 +284,7 @@ def _unpack_wa_sessions(items):
         print("session restore failed", repr(e)[:120], flush=True)
 
 
-ORDERS_PERSIST_MAX = 12
+ORDERS_PERSIST_MAX = 8
 orders = {}
 orders_lock = threading.Lock()
 
@@ -360,7 +364,11 @@ def set_order_status(order_id, status):
 
 def state_payload(level=0):
     """The state of record. `level` trims it to fit the panel's 4096 characters."""
-    seen_part = seen[-SEEN_PERSIST_MAX:] if level == 0 else (seen[-5:] if level == 1 else [])
+    # Short tails, not full ids: a wamid is ~50 characters and twenty of them
+    # push the sessions out of the panel. Ten characters still identify a
+    # redelivery, which is all this list is for.
+    seen_part = ([m[-10:] for m in seen[-SEEN_PERSIST_MAX:]] if level == 0
+                 else ([m[-10:] for m in seen[-5:]] if level == 1 else []))
     order_msgs_part = list(state.get("admin_order_ids") or [])[-ORDER_MSGS_PERSIST_MAX:]
     if level >= 2:
         order_msgs_part = order_msgs_part[-10:]
@@ -427,10 +435,10 @@ def apply_state_payload(d):
         if isinstance(d.get("seen"), list):
             with seen_lock:
                 for mid in d["seen"]:
-                    if mid and mid not in seen:
-                        seen.append(mid)
-                if len(seen) > 500:
-                    del seen[:250]
+                    if mid and mid not in seen_tails:
+                        seen_tails.add(mid)
+                if len(seen_tails) > 500:
+                    seen_tails.clear()
         if isinstance(d.get("wa_sessions"), list):
             _unpack_wa_sessions(d["wa_sessions"])
         if isinstance(d.get("orders"), dict):
@@ -675,6 +683,42 @@ def send_admin_panel(text_prefix="لوحة تحكم البوت"):
     # delete each other's message and leave two panels, or none.
     with PANEL_LOCK:
         return _send_admin_panel_locked(text_prefix)
+
+
+def save_state_now():
+    """Write the state carrier to the pinned panel in place: one edit, no new
+    message, nothing for the admin chat to scroll past.
+
+    Called after every customer message, because the panel used to be rewritten
+    only on order events: a deploy in the middle of a conversation then lost
+    whatever step the customer was on.
+    """
+    mid = state.get("panel_msg_id")
+    editor = getattr(bot, "edit_message_text", None)
+    if not mid or editor is None:
+        return False
+    text = None
+    for level in (0, 1, 2, 3):
+        candidate = _compose_panel("", level)
+        if len(candidate) <= PANEL_CHAR_BUDGET:
+            text = candidate
+            break
+    if text is None:
+        text = html.escape(panel_face_line(), quote=False) + carrier_encode(pack_state(min_state_payload()))
+    with PANEL_LOCK:
+        try:
+            _call_with_timeout(editor, text=text, chat_id=ADMIN, message_id=mid,
+                               reply_markup=admin_panel_markup(), parse_mode="HTML")
+            return True
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                return True
+            log("panel edit failed", repr(e)[:120])
+            try:
+                return send_admin_panel()
+            except Exception as e2:
+                log("PANEL WRITE FAILED - state of record not persisted", repr(e2)[:120])
+                return False
 
 
 PANEL_MAX = 3800  # Telegram's hard limit is 4096; leave room for the markup
@@ -1398,6 +1442,8 @@ ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234
 wa_state = {}
 wa_state_lock = threading.Lock()
 seen = []
+# Ids recovered from the panel, kept as their last ten characters.
+seen_tails = set()
 seen_lock = threading.Lock()
 counter = {"n": 0}
 counter_lock = threading.Lock()
@@ -1955,6 +2001,74 @@ def send_payment_prompt(wa_id, s):
     )
 
 
+def ask_id_confirm(wa_id, s, pid):
+    """Read the id back before it reaches the admin: a transposed digit here
+    sends the coins to a stranger. One place, so a resumed conversation asks
+    exactly the same question as a fresh one."""
+    pid = str(pid)
+    s["pubg_pending"] = pid
+    s.pop("pending_name", None)
+    s["step"] = "confirm_id"
+    if WA_NAME_LOOKUP and not s.get("no_lookup"):
+        status, game_name = lookup_player_name(pid)
+        if status == "invalid":
+            # A wrong ID is worth stopping here: it cannot be topped up.
+            s["pubg_pending"] = None
+            s["step"] = "player_id"
+            send_text(wa_id, "الـ ID ده مش موجود في ببجي ❌\nراجعه من البروفايل واكتبه تاني 👇")
+            return
+        if status == "valid" and game_name:
+            s["pending_name"] = game_name
+            send_buttons(
+                wa_id,
+                "الاسم المسجل على الـ ID ده:\n\n" + game_name
+                + "\n\nاسمك " + game_name + "؟",
+                [("idok", "✅ صح"), ("idno", "❌ غلط")],
+            )
+            return
+    send_buttons(
+        wa_id,
+        "الـ ID اللي هتشحن عليه:\n\n"
+        + " ".join(pid)
+        + "\n\nراجعه كويس — لو فيه رقم غلط الشحن هيروح لحساب تاني.",
+        [("idok", "✅ صح"), ("idno", "❌ غلط")],
+    )
+
+
+def resume_flow(wa_id, s, name="", confirm_tap=False):
+    """A button tapped late resumes the conversation instead of dumping the
+    customer at the menu. True when there was something to resume."""
+    if not s:
+        return False
+    step = s.get("step")
+    pid = str(s.get("pubg_pending") or s.get("pubg") or "")
+    if confirm_tap and pid:
+        # He tapped صح or غلط: the answer belongs to the id question, so ask it
+        # again with the same two buttons rather than guess what he meant.
+        ask_id_confirm(wa_id, s, pid)
+        return True
+    if step == "confirm_id" and pid:
+        ask_id_confirm(wa_id, s, pid)
+        return True
+    if step == "player_id":
+        send_text(wa_id, "اكتب الـ ID 👇")
+        return True
+    if step == "proof":
+        send_payment_prompt(wa_id, s)
+        return True
+    if step == "sender":
+        send_text(wa_id, "تمام ✅ اكتب رقم الموبايل اللي حوّلت منو 📱")
+        return True
+    if step == "done":
+        send_buttons(wa_id, "طلبك تحت المراجعة ✅")
+        return True
+    if pid:
+        # Nothing waiting, but this number did have an id in play: ask again.
+        ask_id_confirm(wa_id, s, pid)
+        return True
+    return False
+
+
 def confirm_player_id(wa_id, s, ok):
     if ok:
         s["pubg"] = s.get("pubg_pending") or ""
@@ -1983,6 +2097,17 @@ def choose_package(wa_id, pkg, name=""):
         "اكتب ID اللاعب في ببجي.\n"
         "هتلاقيه في اللعبة: البروفايل ← ID",
     )
+
+
+def _session_expired(s):
+    """True when the conversation is older than the resume window."""
+    ts = s.get("ts")
+    if not ts:
+        return False
+    try:
+        return (time.time() - int(ts)) > WA_SESSION_TTL_MIN * 60
+    except Exception:
+        return False
 
 
 def new_session(wa_id, name=""):
@@ -2034,35 +2159,7 @@ def handle_text(wa_id, text, name=""):
             send_text(wa_id, "الـ ID لازم يكون أرقام بس (من 6 لـ 15 رقم).\nاكتبه تاني 👇")
             return
         if WA_CONFIRM_ID and not is_test_number(wa_id):
-            # Read it back before it reaches the admin: a transposed digit here
-            # sends the coins to a stranger.
-            s["pubg_pending"] = pid
-            s.pop("pending_name", None)
-            if WA_NAME_LOOKUP and not s.get("no_lookup"):
-                status, game_name = lookup_player_name(pid)
-                if status == "invalid":
-                    # A wrong ID is worth stopping here: it cannot be topped up.
-                    s["pubg_pending"] = None
-                    send_text(wa_id, "الـ ID ده مش موجود في ببجي ❌\nراجعه من البروفايل واكتبه تاني 👇")
-                    return
-                if status == "valid" and game_name:
-                    s["pending_name"] = game_name
-                    s["step"] = "confirm_id"
-                    send_buttons(
-                        wa_id,
-                        "الاسم المسجل على الـ ID ده:\n\n" + game_name
-                        + "\n\nاسمك " + game_name + "؟",
-                        [("idok", "✅ صح"), ("idno", "❌ غلط")],
-                    )
-                    return
-            s["step"] = "confirm_id"
-            send_buttons(
-                wa_id,
-                "الـ ID اللي هتشحن عليه:\n\n"
-                + " ".join(pid)
-                + "\n\nراجعه كويس — لو فيه رقم غلط الشحن هيروح لحساب تاني.",
-                [("idok", "✅ صح"), ("idno", "❌ غلط")],
-            )
+            ask_id_confirm(wa_id, s, pid)
             return
         s["pubg"] = pid
         s["step"] = "proof"
@@ -2258,7 +2355,18 @@ def handle_message(msg):
     if not wa_id:
         return
     with _session_guard(wa_id):
-        return _handle_message_inner(msg)
+        try:
+            return _handle_message_inner(msg)
+        finally:
+            # The step the customer is on is now the state of record: a deploy
+            # a second later must not take it away.
+            try:
+                sess = wa_state.get(wa_id)
+                if sess is not None:
+                    sess["ts"] = int(time.time())
+                save_state_now()
+            except Exception as e:
+                print("wa state persist failed", repr(e)[:120])
 
 
 def _handle_message_inner(msg):
@@ -2293,6 +2401,19 @@ def _handle_message_inner(msg):
     except Exception as e:
         print("wa closure check failed", e)
 
+    # A conversation that has been sitting longer than the window starts fresh:
+    # the screenshot and the price may be stale by then. Inside the window it
+    # resumes exactly where it stopped.
+    try:
+        old = wa_state.get(wa_id)
+        if old and old.get("step") not in WA_SESSION_IDLE_STEPS and _session_expired(old):
+            new_session(wa_id, name)
+            send_text(wa_id, "ابتدينا من الأول عشان الوقت طال 🙏")
+            send_packages(wa_id)
+            return
+    except Exception as e:
+        print("wa session expiry check failed", repr(e)[:120])
+
     # A customer talking to the bot is the shop working, whatever he sends.
     try:
         note_activity()
@@ -2315,8 +2436,10 @@ def _handle_message_inner(msg):
             sess = get_session(wa_id, name)
             if sess.get("step") == "confirm_id":
                 confirm_player_id(wa_id, sess, rid == "idok")
-            else:
-                send_buttons(wa_id, "مفيش حاجة مستنية تأكيد دلوقتي.")
+            elif not resume_flow(wa_id, sess, name, confirm_tap=True):
+                # Genuinely nothing to resume: start the order from the top.
+                new_session(wa_id, name)
+                send_packages(wa_id)
             return
         if rid.startswith("pkg:"):
             pkg = rid[4:]
@@ -2348,7 +2471,7 @@ def process(payload):
             for msg in value.get("messages") or []:
                 mid = msg.get("id")
                 with seen_lock:
-                    if mid and mid in seen:
+                    if mid and (mid in seen or mid[-10:] in seen_tails):
                         continue
                     if mid:
                         seen.append(mid)
@@ -2515,7 +2638,7 @@ RECOVERY_RETRY_WAIT = 5
 
 # How many recent message ids ride on the panel. The panel is one Telegram
 # message (4096 characters), so this stays small on purpose.
-SEEN_PERSIST_MAX = 20
+SEEN_PERSIST_MAX = 12
 ORDER_MSGS_PERSIST_MAX = 40
 
 # Latest recovery outcome, mirrored on /health so a silent thread cannot hide.
