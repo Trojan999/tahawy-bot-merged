@@ -1791,7 +1791,7 @@ def choose_package(wa_id, pkg, name=""):
     s["step"] = "player_id"
     notice = ""
     if WA_NAME_LOOKUP:
-        notice = "\n\n🔎 هنتحقق من الـ ID مع المورد عشان نتأكد من الاسم. لو مش موافق اكتب: تخطي"
+        notice = "\n\n🔎 بنتأكد من الـ ID واسم اللاعب في ببجي... لحظة"
     send_text(
         wa_id,
         f"✅ اخترت {pkg} — {PRICE[pkg]} جنيه\n\n"
@@ -1839,10 +1839,11 @@ def handle_text(wa_id, text, name=""):
     if s["step"] == "player_id":
         pid = t.replace(" ", "")
         if WA_NAME_LOOKUP and not s.get("no_lookup") and pid in ("تخطي", "تخطى", "skip", "لا"):
-            # He does not want his id checked with the supplier. Read it back to
-            # him instead; nothing leaves the bot.
+            # He declined the name check. Nothing leaves the bot; he gets the
+            # spaced read-back instead. The prompt never offers this, so only a
+            # customer who types it himself ever reaches this branch.
             s["no_lookup"] = True
-            send_text(wa_id, "تمام، مش هنتحقق من الـ ID مع المورد.\nاكتب الـ ID 👇")
+            send_text(wa_id, "تمام، هنكمل على طول.\nاكتب الـ ID 👇")
             return
         if not pid.isdigit() or not (6 <= len(pid) <= 15):
             send_text(wa_id, "الـ ID لازم يكون أرقام بس (من 6 لـ 15 رقم).\nاكتبه تاني 👇")
