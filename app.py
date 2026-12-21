@@ -1789,11 +1789,14 @@ def choose_package(wa_id, pkg, name=""):
     s = get_session(wa_id, name)
     s["pkg"] = pkg
     s["step"] = "player_id"
+    notice = ""
+    if WA_NAME_LOOKUP:
+        notice = "\n\n🔎 هنتحقق من الـ ID مع المورد عشان نتأكد من الاسم. لو مش موافق اكتب: تخطي"
     send_text(
         wa_id,
         f"✅ اخترت {pkg} — {PRICE[pkg]} جنيه\n\n"
         "اكتب ID اللاعب في ببجي.\n"
-        "هتلاقيه في اللعبة: البروفايل ← ID",
+        "هتلاقيه في اللعبة: البروفايل ← ID" + notice,
     )
 
 
@@ -1835,6 +1838,12 @@ def handle_text(wa_id, text, name=""):
 
     if s["step"] == "player_id":
         pid = t.replace(" ", "")
+        if WA_NAME_LOOKUP and not s.get("no_lookup") and pid in ("تخطي", "تخطى", "skip", "لا"):
+            # He does not want his id checked with the supplier. Read it back to
+            # him instead; nothing leaves the bot.
+            s["no_lookup"] = True
+            send_text(wa_id, "تمام، مش هنتحقق من الـ ID مع المورد.\nاكتب الـ ID 👇")
+            return
         if not pid.isdigit() or not (6 <= len(pid) <= 15):
             send_text(wa_id, "الـ ID لازم يكون أرقام بس (من 6 لـ 15 رقم).\nاكتبه تاني 👇")
             return
@@ -1843,7 +1852,7 @@ def handle_text(wa_id, text, name=""):
             # sends the coins to a stranger.
             s["pubg_pending"] = pid
             s.pop("pending_name", None)
-            if WA_NAME_LOOKUP:
+            if WA_NAME_LOOKUP and not s.get("no_lookup"):
                 status, game_name = lookup_player_name(pid)
                 if status == "invalid":
                     # A wrong ID is worth stopping here: it cannot be topped up.
