@@ -3126,6 +3126,22 @@ def wa_send_closed(wa_id):
         body = customer_closed_text()
     except Exception:
         body = "مرحبًا بك في TAHAWY STORE\n\nنعتذر، البوت متوقف مؤقتًا. جرب تاني بعد شوية 🙏"
+    if is_tg(wa_id):
+        # Telegram keeps the two buttons it has always shown here, with today's
+        # labels: the WhatsApp support link and the retry. The retry carries the
+        # engine's menu callback, which is what "main" did on the old flow, so
+        # the button does the same thing it always did.
+        cid = tg_chat_id(wa_id)
+        if cid is None:
+            return None
+        m = types.InlineKeyboardMarkup()
+        m.add(types.InlineKeyboardButton("🛟 التواصل مع الدعم", url="https://wa.me/20" + MYNUM))
+        m.add(types.InlineKeyboardButton("🔄 المحاولة مرة أخرى", callback_data="cmd:menu"))
+        try:
+            return bot.send_message(cid, body, reply_markup=m)
+        except Exception as e:
+            print("tg closed failed", mask_text(e, 120))
+            return None
     send_buttons(wa_id, body, buttons=[("cmd:support", "🛟 للشكوى والدعم")])
 
 
