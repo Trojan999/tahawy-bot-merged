@@ -2003,30 +2003,12 @@ def handle_text(wa_id, text, name=""):
         return
 
     if s["step"] == "amount":
-        # Free text: "40", "٤٠" and "40 جنيه" all mean 40.
-        found = re.findall(r"\d+", digits(t))
-        amount = found[0] if found else ""
-        if not amount or not (1 <= int(amount) <= 100000):
-            tries = int(s.get("amount_tries") or 0) + 1
-            s["amount_tries"] = tries
-            if tries >= 2:
-                # Do not trap him in a loop, and never assume it matched: the
-                # card says it could not read the amount.
-                s["amount"] = None
-                s["amount_ok"] = None
-                s["step"] = "sender"
-                send_text(wa_id, "مش قادر أقرا المبلغ 🙏 هنكمل، واكتب رقم الموبايل اللي حوّلت منو 📱")
-                return
-            send_text(wa_id, "اكتب المبلغ بالأرقام بس (مثال: 40) 👇")
-            return
-        s["amount"] = int(amount)
-        price = PRICE.get(s.get("pkg"))
-        s["amount_ok"] = (price is not None and int(amount) == int(price))
+        # The typed amount is gone from the flow. An order already sitting at
+        # this step during the deploy moves on without anything being judged.
+        s["amount"] = None
+        s["amount_ok"] = None
         s["step"] = "sender"
-        if s["amount_ok"]:
-            send_text(wa_id, "تمام ✅ المبلغ مطابق. اكتب رقم الموبايل اللي حوّلت منو 📱")
-        else:
-            send_text(wa_id, "وصل ✅ هنراجع المبلغ. اكتب رقم الموبايل اللي حوّلت منو 📱")
+        send_text(wa_id, "تمام ✅ اكتب رقم الموبايل اللي حوّلت منو 📱")
         return
 
     if s["step"] == "proof":
@@ -2070,17 +2052,6 @@ def handle_text(wa_id, text, name=""):
                     summary += ("\n✅ العميل أكّد الاسم: " + str(s["pending_name"])) if s.get("pending_name") else "\n✅ العميل أكّد الـ ID بنفسه"
                 else:
                     summary += "\n⚠️ الـ ID مش متأكد من العميل"
-            if WA_CHECK_AMOUNT:
-                # This compares what the customer says he sent against the price.
-                # It does not see the transfer, so it never claims to have
-                # verified anything - only مطابق or غير مطابق.
-                if s.get("amount") is None:
-                    summary += "\n⚠️ المبلغ غير مقروء — راجع التحويل"
-                elif s.get("amount_ok"):
-                    summary += "\n✅ المبلغ مطابق: " + str(s.get("amount")) + " جنيه"
-                else:
-                    summary += ("\n⚠️ المبلغ غير مطابق — حوّل " + str(s.get("amount"))
-                                + " والسعر " + str(PRICE.get(s.get("pkg"))) + " جنيه")
         with wa_orders_lock:
             wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
         paid = s.get("amount") if s.get("amount") is not None else PRICE[s["pkg"]]
@@ -2138,16 +2109,10 @@ def handle_image(wa_id, media_id, mime, name=""):
     s["proof"] = body
     s["proof_media_id"] = media_id
     s["proof_type"] = ctype or mime or "image/jpeg"
-    if WA_CHECK_AMOUNT and not is_test_number(wa_id):
-        s["step"] = "amount"
-        send_text(
-            wa_id,
-            "تمام ✅ وصل الاسكرين\n\nكام المبلغ اللي حوّلته؟ اكتب الرقم بالجنيه (مثال: "
-            + str(PRICE.get(s.get("pkg"), "")) + ")",
-        )
-    else:
-        s["step"] = "sender"
-        send_text(wa_id, "تمام ✅ وصل الاسكرين\nدلوقتي اكتب الرقم اللي حوّلت منو 📱")
+    # Nothing is asked about the amount: the customer sends the screenshot and
+    # the next thing the bot needs is the number he transferred from.
+    s["step"] = "sender"
+    send_text(wa_id, "تمام ✅ وصل الاسكرين\ndلوقتي اكتب الرقم اللي حوّلت منو 📱")
     # Redraw so this step reaches the panel, which is the only place a restart
     # can read it back from.
     send_admin_panel("📸 وصل إثبات تحويل واتساب — في انتظار رقم المُحوِّل")
