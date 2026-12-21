@@ -2042,9 +2042,12 @@ def handle_text(wa_id, text, name=""):
             f"💰 السعر: {PRICE[s['pkg']]} جنيه\n"
             f"🔢 ID اللاعب: {s['pubg']}\n"
             + f"📱 الرقم اللي حوّل منه: {sender}\n"
-            f"💬 رقم الواتساب: {wa_id}\n"
-            f"👤 الاسم: {s.get('name') or '-'}"
+            f"💬 رقم الواتساب: {wa_id}"
         )
+        # No empty label on the card: a line with nothing in it is noise on a
+        # card he reads on a phone.
+        if str(s.get("name") or "").strip():
+            summary += "\n👤 الاسم: " + str(s["name"]).strip()
         if s.get("pending_name"):
             summary += "\n🎮 الاسم في اللعبة: " + str(s["pending_name"])
         if is_test_number(wa_id):
