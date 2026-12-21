@@ -6,6 +6,8 @@ from flask import Flask, request
 import os
 import html
 import json
+import base64
+import zlib
 import re
 import traceback
 import urllib.request
@@ -461,6 +463,15 @@ def load_state_from_panel():
     if not pinned:
         rlog("state recovery: admin chat has no pinned message")
         return "no_pin"
+    payload = carrier_decode(text)
+    if payload is not None:
+        try:
+            ok = apply_state_payload(payload)
+        except Exception as e:
+            rlog("state recovery parse failed:", repr(e)[:200])
+            return "no_state_line"
+        rlog("state recovered from panel:", ok, state["auto_mode"], state["bot_enabled"], state["maintenance_until"])
+        return "recovered"
     for line in text.split("\n"):
         line = line.strip()
         if line.startswith(STATE_PREFIX):
@@ -678,38 +689,101 @@ def panel_face_line():
     return "🟢 المتجر شغال"
 
 
+# The panel has to read as one plain line, but after a restart the pinned
+# message is the only thing a bot can read back. So the state of record rides on
+# that same line as zero-width characters: nothing to look at in the chat, and
+# exact on the wire. Three carrier characters hold one base64 character.
+CARRIER_CHARS = ("\u200b", "\u200c", "\u200d", "\u2060")
+PANEL_CHAR_BUDGET = 3900  # Telegram's hard limit is 4096
+
+
+def pack_state(payload):
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(zlib.compress(raw, 9)).decode().rstrip("=")
+
+
+B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def carrier_encode(text):
+    """Base64 text as invisible characters: three carrier chars per symbol."""
+    out = []
+    for ch in text:
+        v = B64_ALPHABET.index(ch)
+        out.append(CARRIER_CHARS[(v >> 4) & 3])
+        out.append(CARRIER_CHARS[(v >> 2) & 3])
+        out.append(CARRIER_CHARS[v & 3])
+    return "".join(out)
+
+
+def carrier_decode(blob):
+    vals = [CARRIER_CHARS.index(ch) for ch in (blob or "") if ch in CARRIER_CHARS]
+    if not vals or len(vals) % 3:
+        return None
+    chars = []
+    for i in range(0, len(vals), 3):
+        chars.append(B64_ALPHABET[(vals[i] << 4) | (vals[i + 1] << 2) | vals[i + 2]])
+    try:
+        s = "".join(chars)
+        raw = zlib.decompress(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)))
+        payload = json.loads(raw.decode())
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def min_state_payload():
+    """Only the switches: the floor when even the trimmed state will not fit."""
+    return {
+        "v": 1,
+        "auto_mode": bool(state.get("auto_mode", True)),
+        "bot_enabled": bool(state.get("bot_enabled", True)),
+        "maintenance_until": state["maintenance_until"].isoformat()
+        if state.get("maintenance_until")
+        else None,
+        "skipped": sorted(state.get("skipped") or []),
+    }
+
+
 def _compose_panel(text_prefix, level):
-    # Everything technical rides in one spoiler at the bottom: the timezone (El
-    # Alamein, which drives the prayer pause), the memory figure, and the state
-    # line the bot reads back after a restart. A partner sees only the status.
-    raw_state = STATE_PREFIX + " " + json.dumps(state_payload(level), ensure_ascii=False)
-    hidden = "📍 التوقيت: مدينة العلمين\n💾 الذاكرة: " + str(rss_mb()) + " MB\n" + raw_state
-    return (html.escape(panel_face_line(), quote=False) + "\n\n"
-            + '<span class="tg-spoiler">' + html.escape(hidden, quote=False) + "</span>")
+    # One line, exactly: the status a partner reads. Nothing else is visible.
+    return html.escape(panel_face_line(), quote=False) + carrier_encode(pack_state(state_payload(level)))
 
 
-def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت"):
+def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت", visible_state=False):
     # Snapshot before the send: the old panels are deleted only after the new
     # one exists and is pinned, so a failed send can never leave none behind.
     old_ids = _panel_ids_snapshot()
     cleanup_panels()
-    text = None
-    for level in (0, 1, 2, 3):
-        candidate = _compose_panel(text_prefix, level)
-        if len(candidate) <= PANEL_MAX:
-            text = candidate
-            break
-    if text is None:
-        # Even the trimmed state is too big: the state itself still has to land.
-        text = html.escape(state_line(3), quote=False)
-        log("panel over budget, sending state only", len(text))
+    face = html.escape(panel_face_line(), quote=False)
+    verify = True
+    if visible_state:
+        # Only if Telegram ever strips the invisible carrier: a plain, bounded
+        # state line under the status line keeps restarts working.
+        text = face + "\n\n" + state_line(3)
+        verify = False
+    else:
+        text = None
+        for level in (0, 1, 2, 3):
+            candidate = _compose_panel(text_prefix, level)
+            if len(candidate) <= PANEL_CHAR_BUDGET:
+                text = candidate
+                break
+        if text is None:
+            # Even the trimmed state is too big. Keep the status line and carry
+            # only the switches: the panel must never approach Telegram's 4096
+            # limit, because a panel that cannot be sent is a silent outage.
+            text = face + carrier_encode(pack_state(min_state_payload()))
+            log("panel over budget, carrying the switches only", len(text))
     try:
         msg = bot.send_message(ADMIN, text, reply_markup=admin_panel_markup(), parse_mode="HTML")
     except Exception as e:
         print("panel send failed", e)
         try:
-            msg = bot.send_message(ADMIN, state_line(3))
-            log("panel fell back to state-only after a send failure")
+            # No parse mode: the carrier needs no markup, only the text.
+            msg = bot.send_message(ADMIN, face + carrier_encode(pack_state(state_payload(3))),
+                                   reply_markup=admin_panel_markup())
+            log("panel fell back to plain text after a send failure")
         except Exception as e2:
             log("PANEL WRITE FAILED - state of record not persisted", repr(e2)[:120])
             return False
@@ -718,6 +792,29 @@ def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت"):
         bot.pin_chat_message(ADMIN, msg.message_id, disable_notification=True)
     except Exception as e:
         print("panel pin failed", e)
+    if verify:
+        # Telegram stores text verbatim, but the panel is the state of record:
+        # read the pinned message back and confirm the carrier is really there.
+        pinned_now = None
+        for attempt in (0, 1):
+            try:
+                chat = _call_with_timeout(bot.get_chat, ADMIN)
+                pinned_now = getattr(chat, "pinned_message", None)
+            except Exception as e:
+                print("panel carrier check failed", mask_text(e, 120))
+                break
+            if getattr(pinned_now, "message_id", None) == msg.message_id:
+                break
+            time.sleep(0.4)
+        if getattr(pinned_now, "message_id", None) == msg.message_id:
+            got = carrier_decode(getattr(pinned_now, "text", "") or "")
+            if got is None:
+                log("panel carrier NOT preserved by telegram - falling back to a visible state line")
+                return _send_admin_panel_locked(text_prefix, visible_state=True)
+            log("panel carrier verified from telegram:", len(got.get("orders") or {}), "orders",
+                len(got.get("wa_sessions") or []), "sessions")
+        elif pinned_now is not None:
+            log("panel carrier check skipped: pin not surfaced yet", getattr(pinned_now, "message_id", None))
     for mid in old_ids:
         if mid == msg.message_id:
             continue
@@ -732,6 +829,7 @@ def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت"):
     # redraw must be visible from outside the admin chat.
     print("panel redrawn:", (text_prefix or "").split("\n")[0][:60], "msg", msg.message_id, flush=True)
     return True
+
 
 def btn(txt, cb):
     return types.InlineKeyboardButton(txt, callback_data=cb)
