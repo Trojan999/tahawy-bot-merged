@@ -2345,6 +2345,11 @@ def health():
     return {
         "ok": True,
         "memory_mb": rss_mb(),
+        # One field a keyword monitor can watch: true only when this process is
+        # actually serving - polling its Telegram side and able to accept Meta's
+        # signed webhooks. Operator choices (auto mode, bot enabled) are not in
+        # it, so switching the shop to manual at night is not an outage.
+        "serving": bool(POLL_TELEGRAM and WA_APP_SECRET),
         "receipt_ocr": bool(WA_RECEIPT_OCR and receipt_ocr is not None),
         "tesseract": tesseract_version(),
         "tesseract_langs": tesseract_langs(),
