@@ -2329,6 +2329,17 @@ def tesseract_version():
         return ""
 
 
+def tesseract_langs():
+    """The language data actually installed in this image."""
+    try:
+        out = subprocess.run([os.environ.get("TESSERACT_BIN", "tesseract"), "--list-langs"],
+                             capture_output=True, text=True, timeout=5)
+        lines = [l.strip() for l in (out.stdout or "").splitlines()[1:] if l.strip()]
+        return lines[:12]
+    except Exception:
+        return []
+
+
 @app.get("/health")
 def health():
     return {
@@ -2336,6 +2347,7 @@ def health():
         "memory_mb": rss_mb(),
         "receipt_ocr": bool(WA_RECEIPT_OCR and receipt_ocr is not None),
         "tesseract": tesseract_version(),
+        "tesseract_langs": tesseract_langs(),
         "configured": bool(WA_TOKEN and WA_PHONE_ID),
         "telegram_polling": POLL_TELEGRAM,
         "signature_enforced": bool(WA_APP_SECRET),
@@ -2343,6 +2355,31 @@ def health():
         "auto_mode": state.get("auto_mode"),
         "recovery": RECOVERY_STATUS,
     }
+
+
+@app.post("/ocr-probe")
+def ocr_probe():
+    """Read an image posted to this endpoint. Off unless OCR_PROBE_TOKEN is set.
+
+    It exists so the reading can be proven on a deployed image with real
+    screenshots without sending anything through WhatsApp. It reads only; it
+    never replies, never records an order and never touches a session.
+    """
+    token = os.environ.get("OCR_PROBE_TOKEN", "").strip()
+    if not token or receipt_ocr is None:
+        return {"ok": False, "error": "not enabled"}, 404
+    if request.headers.get("X-Probe-Token", "") != token:
+        return {"ok": False, "error": "forbidden"}, 403
+    raw = request.get_data() or b""
+    if not raw:
+        return {"ok": False, "error": "no image"}, 400
+    try:
+        read = receipt_ocr.read_receipt(raw)
+    except Exception as e:
+        return {"ok": False, "error": repr(e)[:160]}, 500
+    return {"ok": True, "amount": read.get("amount"), "package": read.get("package"),
+            "reason": read.get("reason", ""), "tesseract": tesseract_version(),
+            "langs": tesseract_langs()}
 
 
 @app.get("/webhook")
