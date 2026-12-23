@@ -1208,7 +1208,7 @@ def show_payment_instructions(uid):
         bot.send_message(uid, t, reply_markup=m2)
     else:
         amt = USDT[pkg]
-        t1 = f"💸 حول {amt} USDT\n🟡 Binance: {BINANCE}"
+        t1 = f"💸 حول {amt} USDT\n🔶 Binance: {BINANCE}"
         bot.send_message(uid, t1)
         t2 = "امشي على الخطوات في الصورة دي 👇\n1- دوس Pay\n2- دوس إرسال\n3- اختار إرسال إلى مستخدم Binance\n4- اكتب الـ ID ده: 570980785\nمتحولش على عنوان ولا شبكة، بالـ ID بس\n\n📸 ابعت اسكرين التحويل 👇"
         try:
@@ -1508,7 +1508,7 @@ def all_cb(c):
         data[uid]["user"] = c.from_user.username
         m = types.InlineKeyboardMarkup()
         m.add(btn("💳 محفظة كاش", "pay_cash"))
-        m.add(btn("🟡 Binance", "pay_binance"))
+        m.add(btn("🔶 Binance", "pay_binance"))
         t = "✅ اختارت " + pkg + " 🎮\n🔥 TAHAWY STORE 🔥\n👇 اختار طريقة الدفع 👇"
         try: bot.send_photo(cid, PHOTO_URL, caption=t, reply_markup=m)
         except: bot.send_message(cid, t, reply_markup=m)
@@ -1526,7 +1526,7 @@ def all_cb(c):
         return
     if d == "pay_binance":
         data[uid]["method"] = "binance"
-        bot.send_message(cid, "🟡 Binance 🟡\n🎮 30UC = 0.70 USDT\n🎮 60UC = 1 USDT\n🔥 325UC = 5 USDT\n💎 660UC = 10.1 USDT\n👑 1800UC = 25.3 USDT\n")
+        bot.send_message(cid, "🔶 Binance 🔶\n🎮 30UC = 0.70 USDT\n🎮 60UC = 1 USDT\n🔥 325UC = 5 USDT\n💎 660UC = 10.1 USDT\n👑 1800UC = 25.3 USDT\n")
         m2 = types.InlineKeyboardMarkup()
         m2.add(btn("🏠 الرجوع للقائمة الرئيسية", "main"))
         try:
@@ -2206,7 +2206,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-23 pass + premium products, binance diamond"
+BUILD_MARKER = "2026-12-23 pass + premium, binance diamond everywhere"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -2944,7 +2944,7 @@ def send_payment_prompt(wa_id, s):
         method = pay_methods_for(wa_id)[0]
     if method == "binance":
         amt = USDT[s["pkg"]]
-        send_text(wa_id, f"💸 حول {amt} USDT\n🟡 Binance: {BINANCE}")
+        send_text(wa_id, f"💸 حول {amt} USDT\n🔶 Binance: {BINANCE}")
         steps = ("امشي على الخطوات في الصورة دي 👇\n"
                  "1- دوس Pay\n2- دوس إرسال\n3- اختار إرسال إلى مستخدم Binance\n"
                  "4- اكتب الـ ID ده: " + str(BINANCE) + "\n"
