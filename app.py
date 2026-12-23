@@ -2206,7 +2206,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-23 pass + premium products, cash only"
+BUILD_MARKER = "2026-12-23 pass + premium products, binance diamond"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -2890,7 +2890,7 @@ PAY_METHODS = {
     "whatsapp": ("cash",),
     "telegram": ("cash", "binance"),
 }
-PAY_LABEL = {"cash": "👛 محفظة كاش", "binance": "🟡 Binance"}
+PAY_LABEL = {"cash": "👛 محفظة كاش", "binance": "🔶 Binance"}
 
 
 def pay_methods_for(key):
