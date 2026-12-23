@@ -549,7 +549,7 @@ def offer_last_id(wa_id, s, pkg):
     s["step"] = "offer_id"
     send_buttons(
         wa_id,
-        "✅ اخترت " + str(pkg) + " — " + str(PRICE.get(pkg)) + " جنيه\n\n"
+        "✅ اخترت " + PRODUCT_LABEL.get(pkg, str(pkg)) + " — " + str(PRICE.get(pkg)) + " جنيه\n\n"
         "الـ ID اللي استخدمته قبل كده:\n\n" + pid + "\n\n"
         "آخر مرة: " + _age_text(ts) + "\n\nهو نفسه؟",
         [("lastid_yes", "✅ أيوه"), ("lastid_no", "❌ لأ، هكتبه")],
@@ -1258,7 +1258,7 @@ def order_cmd(m):
     bot.send_message(
         ADMIN,
         "🧾 " + oid + " — " + label + "\n"
-        "🎮 الباقة: " + str(rec.get("pkg") or "-") + "\n"
+        "🎮 الباقة: " + PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-")) + "\n"
         "💰 السعر: " + str(rec.get("amount") if rec.get("amount") is not None else "-") + " جنيه\n"
         "🔢 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
         "📱 العميل: " + str(rec.get("wa") or "-") + "\n"
@@ -1793,7 +1793,26 @@ WA_CASH = [
     ("660UC", 570),
     ("1800UC", 1425),
 ]
+
+# Pass and premium products. Same order flow as UC - player id only, no
+# password - and cash only: no Binance price exists for them, so Binance is
+# never offered on them. Telegram sells them; WhatsApp still sells UC only.
+PASS_PRODUCTS = [
+    ("RP50", "رويال باس LV1-50", 300),
+    ("RP100", "رويال باس LV1-100", 620),
+    ("ELITE", "إيليت بلس (Elite Pass Plus)", 1500),
+    ("PRIME", "بريميوم / PRIME", 55),
+]
+
+# What the customer reads for each product key, and what it costs.
+PRODUCT_LABEL = {k: k for k, _ in WA_CASH}
+PRODUCT_LABEL.update({k: l for k, l, _ in PASS_PRODUCTS})
 PRICE = dict(WA_CASH)
+PRICE.update({k: p for k, _, p in PASS_PRODUCTS})
+
+# (key, label, price) in the order the customer sees them.
+UC_ITEMS = [(k, PRODUCT_LABEL[k], p) for k, p in WA_CASH]
+TG_ITEMS = UC_ITEMS + [(k, l, p) for k, l, p in PASS_PRODUCTS]
 
 ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
@@ -2124,7 +2143,7 @@ def delivery_confirmation_text(order_id):
     return (
         "✅ تم شحن طلبك\n"
         "🆔 الطلب: " + str(order_id) + "\n"
-        "🎮 الباقة: " + pkg + "\n"
+        "🎮 الباقة: " + PRODUCT_LABEL.get(pkg, pkg) + "\n"
         "🔢 ID اللاعب: " + pid + "\n"
         "🕒 وقت التسليم: " + clock_ar() + "\n\n"
         "لو ناقصك أي حاجة ابعتلنا هنا."
@@ -2600,7 +2619,8 @@ def support_intro(wa_id, name=""):
 
 
 # The package-button face Telegram has always had, one emoji per package.
-TG_PKG_EMOJI = {"30UC": "🎮", "60UC": "🎮", "325UC": "🔥", "660UC": "💎", "1800UC": "👑"}
+TG_PKG_EMOJI = {"30UC": "🎮", "60UC": "🎮", "325UC": "🔥", "660UC": "💎", "1800UC": "👑",
+               "RP50": "🎟️", "RP100": "🎟️", "ELITE": "🎟️", "PRIME": "💠"}
 
 
 def send_packages(wa_id):
@@ -2612,9 +2632,9 @@ def send_packages(wa_id):
         try:
             m = types.InlineKeyboardMarkup()
             m.row_width = 2
-            for pkg, price in WA_CASH:
+            for pkg, label, price in TG_ITEMS:
                 m.add(types.InlineKeyboardButton(
-                    TG_PKG_EMOJI.get(pkg, "🎮") + " " + str(pkg) + " - " + str(price) + "ج",
+                    TG_PKG_EMOJI.get(pkg, "🎟️") + " " + label + " - " + str(price) + "ج",
                     callback_data="pkg:" + str(pkg)))
             # Telegram's own greeting: the store photo, the working-hours line
             # and the package buttons, exactly as a Telegram customer sees it.
@@ -2870,7 +2890,7 @@ PAY_METHODS = {
     "whatsapp": ("cash",),
     "telegram": ("cash", "binance"),
 }
-PAY_LABEL = {"cash": "💳 محفظة كاش", "binance": "🟡 Binance"}
+PAY_LABEL = {"cash": "👛 محفظة كاش", "binance": "🟡 Binance"}
 
 
 def pay_methods_for(key):
@@ -2896,8 +2916,10 @@ def send_photo_url(key, url, caption=""):
 def ask_payment_method(wa_id, s):
     """A channel that offers one method goes straight to its instructions, so
     the WhatsApp customer sees exactly what he saw before. A channel that
-    offers more than one asks, using only what that channel offers."""
-    methods = pay_methods_for(wa_id)
+    offers more than one asks, using only what that channel offers - and only
+    what the product can be paid with."""
+    methods = [m for m in pay_methods_for(wa_id)
+               if m == "cash" or s.get("pkg") in USDT]
     if len(methods) <= 1:
         s["method"] = methods[0]
         send_payment_prompt(wa_id, s)
@@ -2912,6 +2934,10 @@ def ask_payment_method(wa_id, s):
 
 def send_payment_prompt(wa_id, s):
     method = s.get("method") or "cash"
+    if method == "binance" and s.get("pkg") not in USDT:
+        # No Binance price exists for this product, so it is never sold that
+        # way: the customer falls to cash without being told anything.
+        method = "cash"
     if not pay_offered(wa_id, method):
         # Not offered on his channel: he never sees it, and is never refused
         # after choosing it - he just gets the method his channel has.
@@ -2926,10 +2952,11 @@ def send_payment_prompt(wa_id, s):
         if send_photo_url(wa_id, BINANCE_PHOTO_URL, steps) is None:
             send_text(wa_id, steps)
         return
-    if is_tg(wa_id):
-        # Telegram has always shown the cash price list before the instruction;
-        # the id question already went out at the package tap, so it is not
-        # repeated here.
+    if is_tg(wa_id) and s.get("pkg") in dict(WA_CASH):
+        # Telegram has always shown the UC cash price list before the
+        # instruction; the id question already went out at the package tap, so
+        # it is not repeated here. A pass or premium order has no list to show,
+        # and the amount it pays is named in the instruction itself.
         lines = ["💳 محفظة كاش 💳"]
         for pkg, price in CASH.items():
             lines.append(TG_PKG_EMOJI.get(pkg, "🎮") + " " + pkg + " ب " + str(price) + " جنيه")
@@ -3066,7 +3093,7 @@ def choose_package(wa_id, pkg, name=""):
         # its own store line; the id question rides in the caption. No buttons
         # here: the method menu comes after the id, not at this step.
         caption = (
-            f"✅ اخترت {pkg} — {PRICE[pkg]} جنيه\n🔥 TAHAWY STORE 🔥\n\n"
+            f"✅ اخترت {PRODUCT_LABEL.get(pkg, pkg)} — {PRICE[pkg]} جنيه\n🔥 TAHAWY STORE 🔥\n\n"
             "اكتب ID اللاعب في ببجي.\n"
             "هتلاقيه في اللعبة: البروفايل ← ID"
         )
@@ -3074,7 +3101,7 @@ def choose_package(wa_id, pkg, name=""):
             return
     send_text(
         wa_id,
-        f"✅ اخترت {pkg} — {PRICE[pkg]} جنيه\n\n"
+        f"✅ اخترت {PRODUCT_LABEL.get(pkg, pkg)} — {PRICE[pkg]} جنيه\n\n"
         "اكتب ID اللاعب في ببجي.\n"
         "هتلاقيه في اللعبة: البروفايل ← ID",
     )
@@ -3144,14 +3171,22 @@ def finish_order(wa_id, s, sender, name=""):
             + "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى",
         )
     history_line = customer_history_line(wa_id)
+    # The card says which channel the order came from: after the merge a
+    # Telegram order was labelled "WhatsApp" with "tg:12345" as the number.
+    if is_tg(wa_id):
+        head_line = "🆕 طلب جديد (تيليجرام)\n"
+        contact_line = f"💬 حساب التيليجرام: {tg_chat_id(wa_id) or wa_id}"
+    else:
+        head_line = "🆕 طلب جديد (واتساب)\n"
+        contact_line = f"💬 رقم الواتساب: {wa_id}"
     summary = (
-        "🆕 طلب جديد (واتساب)\n"
-        f"🆔 رقم الطلب: {order_id}\n"
-        f"🎮 الباقة: {s['pkg']}\n"
+        head_line
+        + f"🆔 رقم الطلب: {order_id}\n"
+        f"🎮 الباقة: {PRODUCT_LABEL.get(s['pkg'], s['pkg'])}\n"
         f"💰 السعر: {PRICE[s['pkg']]} جنيه\n"
         f"🔢 ID اللاعب: {s['pubg']}\n"
         + f"📱 الرقم اللي حوّل منه: {sender}\n"
-        f"💬 رقم الواتساب: {wa_id}"
+        + contact_line
     )
     # No empty label on the card: a line with nothing in it is noise on a
     # card he reads on a phone.
