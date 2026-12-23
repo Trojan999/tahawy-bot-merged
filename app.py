@@ -2206,7 +2206,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-22 delivery-confirm + late-rule"
+BUILD_MARKER = "2026-12-23 pass + premium products, cash only"
 
 
 def open_minutes_between(start_ts, end_ts):
