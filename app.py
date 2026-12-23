@@ -1814,6 +1814,21 @@ PRICE.update({k: p for k, _, p in PASS_PRODUCTS})
 UC_ITEMS = [(k, PRODUCT_LABEL[k], p) for k, p in WA_CASH]
 TG_ITEMS = UC_ITEMS + [(k, l, p) for k, l, p in PASS_PRODUCTS]
 
+# The Telegram menu is two levels: three categories, then their packages.
+# WhatsApp still gets the flat list of UC packages it has always had.
+CATEGORIES = [
+    ("uc", "\U0001F3AE \u0634\u062f\u0627\u062a UC"),
+    ("rp", "\U0001F39F\uFE0F \u0631\u0648\u064a\u0627\u0644 \u0628\u0627\u0633 RP"),
+    ("prem", "\U0001F4A0 \u0628\u0631\u064a\u0645\u064a\u0648\u0645"),
+]
+CATEGORY_ITEMS = {
+    "uc": [k for k, _ in WA_CASH],
+    "rp": ["RP50", "RP100", "ELITE"],
+    "prem": ["PRIME"],
+}
+CATEGORY_TITLE = dict(CATEGORIES)
+BACK_LABEL = "\U0001F3E0 \u0627\u0644\u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629"
+
 ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 wa_state = {}
@@ -2206,7 +2221,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-23 pass + premium, binance diamond everywhere"
+BUILD_MARKER = "2026-12-23 category menu, pass + premium"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -2623,30 +2638,40 @@ TG_PKG_EMOJI = {"30UC": "🎮", "60UC": "🎮", "325UC": "🔥", "660UC": "💎"
                "RP50": "🎟️", "RP100": "🎟️", "ELITE": "🎟️", "PRIME": "💠"}
 
 
-def send_packages(wa_id):
-    """Interactive list: one row per package, so the customer taps instead of typing."""
+def tg_category_markup():
+    """The three categories, one per row: the whole main menu on a phone screen."""
+    m = types.InlineKeyboardMarkup()
+    for cat, label in CATEGORIES:
+        m.row(types.InlineKeyboardButton(label, callback_data="cat:" + cat))
+    return m
+
+
+def send_packages(wa_id, photo=True):
+    """Interactive menu: the categories first, then the packages inside one.
+
+    photo=True is the greeting a customer gets at /start (store photo, working
+    hours, categories). photo=False is the same menu as plain text, which is what
+    the back button returns him to.
+    """
     if is_tg(wa_id):
         cid = tg_chat_id(wa_id)
         if cid is None:
             return None
         try:
-            m = types.InlineKeyboardMarkup()
-            m.row_width = 2
-            for pkg, label, price in TG_ITEMS:
-                m.add(types.InlineKeyboardButton(
-                    TG_PKG_EMOJI.get(pkg, "🎟️") + " " + label + " - " + str(price) + "ج",
-                    callback_data="pkg:" + str(pkg)))
-            # Telegram's own greeting: the store photo, the working-hours line
-            # and the package buttons, exactly as a Telegram customer sees it.
-            return bot.send_photo(
-                cid,
-                PHOTO_URL,
-                caption="مرحبًا بك في " + STORE + "\n\n"
-                "هام: علمًا أن مواعيد العمل الرسمية من الساعة 9 صباحًا حتى الساعة 11 مساءً\n\n"
-                "شحن سريع وآمن وبسعر مناسب لك\n\n"
-                "اختر الباقة:",
-                reply_markup=m,
-            )
+            m = tg_category_markup()
+            if photo:
+                # Telegram's own greeting: the store photo, the working-hours line
+                # and the categories, exactly as a Telegram customer sees it.
+                return bot.send_photo(
+                    cid,
+                    PHOTO_URL,
+                    caption="مرحبًا بك في " + STORE + "\n\n"
+                    "هام: علمًا أن مواعيد العمل الرسمية من الساعة 9 صباحًا حتى الساعة 11 مساءً\n\n"
+                    "شحن سريع وآمن وبسعر مناسب لك\n\n"
+                    "اختر القسم:",
+                    reply_markup=m,
+                )
+            return bot.send_message(cid, "اختر القسم:", reply_markup=m)
         except Exception as e:
             print("tg packages failed", mask_text(e, 120))
             return None
@@ -2681,6 +2706,40 @@ def send_packages(wa_id):
             },
         }
     )
+
+
+def send_category(wa_id, cat):
+    """One category's packages, with a way back to the main menu."""
+    if not is_tg(wa_id):
+        send_packages(wa_id)
+        return None
+    cid = tg_chat_id(wa_id)
+    if cid is None:
+        return None
+    items = CATEGORY_ITEMS.get(cat)
+    if not items:
+        # A stale tap (an old message, or a category that no longer exists):
+        # the customer gets the menu he can act on, not a dead end.
+        return send_packages(wa_id, photo=False)
+    try:
+        m = types.InlineKeyboardMarkup()
+        m.row_width = 2
+        for pkg in items:
+            if pkg not in PRICE:
+                continue
+            m.add(types.InlineKeyboardButton(
+                TG_PKG_EMOJI.get(pkg, "🎟️") + " " + PRODUCT_LABEL.get(pkg, pkg)
+                + " - " + str(PRICE[pkg]) + "ج",
+                callback_data="pkg:" + str(pkg)))
+        m.row(types.InlineKeyboardButton(BACK_LABEL, callback_data="cat:main"))
+        return bot.send_message(
+            cid,
+            CATEGORY_TITLE.get(cat, "") + "\n\nاختر الباقة:",
+            reply_markup=m,
+        )
+    except Exception as e:
+        print("tg category failed", mask_text(e, 120))
+        return None
 
 
 def get_media(media_id, key=""):
@@ -3645,6 +3704,13 @@ def _handle_message_inner(msg):
                 send_payment_prompt(wa_id, sess)
             else:
                 ask_payment_method(wa_id, sess)
+            return
+        if rid.startswith("cat:"):
+            cat = rid[4:]
+            if cat == "main":
+                send_packages(wa_id, photo=False)
+            else:
+                send_category(wa_id, cat)
             return
         if rid.startswith("pkg:"):
             pkg = rid[4:]
