@@ -897,7 +897,7 @@ def customer_closed_text():
 
 def send_closed_to_customer(cid):
     m = types.InlineKeyboardMarkup()
-    m.add(types.InlineKeyboardButton("🛟 التواصل مع الدعم", url=SUPPORT_LINK))
+    m.add(types.InlineKeyboardButton("🛟 التواصل مع الدعم", callback_data="support"))
     m.add(types.InlineKeyboardButton("🔄 المحاولة مرة أخرى", callback_data="main"))
     try:
         bot.send_message(cid, customer_closed_text(), reply_markup=m)
@@ -1503,7 +1503,7 @@ def all_cb(c):
             elif action == "no":
                 set_order_status(order_id, "no")
                 clear_pending_order(order_id)
-                send_buttons(wa_id, REJECT_TEXT)
+                send_buttons(wa_id, TG_REJECT_TEXT if is_tg(wa_id) else REJECT_TEXT)
                 bot.send_message(ADMIN, f"❌ تم الرفض — {order_id}")
                 send_admin_panel(f"❌ تم رفض طلب واتساب — {order_id}")
                 try:
@@ -1614,7 +1614,7 @@ def all_cb(c):
         data[uid]["name"] = c.from_user.first_name
         data[uid]["user"] = c.from_user.username
         data[uid]["step"] = "support"
-        t = "🛟 اكتب شكوتك 🛟\n📱 او كلمنا واتساب: " + MYNUM
+        t = "🛟 اكتب شكوتك 🛟\n📩 اكتب مشكلتك هنا وهنرد عليك في نفس المحادثة"
         m2 = types.InlineKeyboardMarkup()
         m2.add(btn("🏠 الرجوع للقائمة الرئيسية", "main"))
         bot.send_message(cid, t, reply_markup=m2)
@@ -2516,6 +2516,12 @@ REJECT_TEXT = (
     "راجع بيانات التحويل وابعتلنا تاني، أو كلّمنا على الدعم وهنساعدك 🙏\n\n"
     "للدعم المباشر: " + SUPPORT_LINK
 )
+# The same rejection on Telegram: support there is the bot itself, so the text
+# names no other channel and carries no WhatsApp link.
+TG_REJECT_TEXT = (
+    "❌ للأسف مقدرناش نأكد تحويلك.\n\n"
+    "راجع بيانات التحويل وابعتلنا تاني، أو اكتبلنا مشكلتك هنا في البوت وهنساعدك 🙏"
+)
 
 # ---- the delivery confirmation -------------------------------------------
 # One short message when the order is marked delivered: the number he can
@@ -2600,7 +2606,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-24 nudge replies, resume and card ids"
+BUILD_MARKER = "2026-12-24 telegram support route, nudge replies, resume, card ids"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -3045,11 +3051,11 @@ def support_intro(wa_id, name=""):
     s = get_session(wa_id, name)
     s["step"] = "support"
     if is_tg(wa_id):
-        # Telegram keeps the support text and the single button it has always
-        # had: nothing on this screen changes for a Telegram customer.
+        # Telegram keeps the single button it has always had. The support route
+        # on this channel is this bot itself, so the text names no other one.
         send_buttons(
             wa_id,
-            "🛟 اكتب شكوتك 🛟\n📱 او كلمنا واتساب: " + MYNUM,
+            "🛟 اكتب شكوتك 🛟\n📩 اكتب مشكلتك هنا وهنرد عليك في نفس المحادثة",
             [("cmd:menu", "🏠 الرجوع للقائمة الرئيسية")],
         )
         return
@@ -3936,15 +3942,16 @@ def wa_send_closed(wa_id):
     except Exception:
         body = "مرحبًا بك في TAHAWY STORE\n\nنعتذر، البوت متوقف مؤقتًا. جرب تاني بعد شوية 🙏"
     if is_tg(wa_id):
-        # Telegram keeps the two buttons it has always shown here, with today's
-        # labels: the WhatsApp support link and the retry. The retry carries the
-        # engine's menu callback, which is what "main" did on the old flow, so
-        # the button does the same thing it always did.
+        # Telegram keeps the two buttons it has always shown here. Support opens
+        # the support screen inside this bot (the engine's support callback), so
+        # nothing sends a Telegram customer to another channel. The retry
+        # carries the engine's menu callback, which is what "main" did on the
+        # old flow, so the button does the same thing it always did.
         cid = tg_chat_id(wa_id)
         if cid is None:
             return None
         m = types.InlineKeyboardMarkup()
-        m.add(types.InlineKeyboardButton("🛟 التواصل مع الدعم", url=SUPPORT_LINK))
+        m.add(types.InlineKeyboardButton("🛟 التواصل مع الدعم", callback_data="cmd:support"))
         m.add(types.InlineKeyboardButton("🔄 المحاولة مرة أخرى", callback_data="cmd:menu"))
         try:
             return bot.send_message(cid, body, reply_markup=m)
