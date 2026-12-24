@@ -2034,7 +2034,13 @@ def send_waiting_list():
 
 # His own WhatsApp number is the shop, not a customer. Two words there give him
 # the numbers the Telegram panel already shows, in the chat he has open.
-OWNER_WA = re.sub(r"\D", "", os.environ.get("WA_OWNER_NUMBER", "201210111960") or "")
+# More than one owner number is allowed: he writes from whichever phone is in
+# his hand, and a comma in WA_OWNER_NUMBER keeps the others working.
+OWNER_WA = tuple(
+    n for n in (re.sub(r"\D", "", part) for part in
+                (os.environ.get("WA_OWNER_NUMBER") or "201204030139,201210111960").split(","))
+    if n
+)
 OWNER_ORDERS_WORDS = ("الطلبات", "طلبات", "الاوردرات", "أوردرات", "الحالة", "حالة")
 OWNER_WAIT_WORDS = ("الانتظار", "انتظار", "قائمة الانتظار", "المستني")
 TELEGRAM_BOT_LINK = "https://t.me/tahawy_store_bot"
@@ -2075,7 +2081,7 @@ def owner_wa_command(wa_id, text):
     """Only his own number, and only these two words: the customer flow is untouched."""
     if not OWNER_WA or is_tg(wa_id):
         return False
-    if re.sub(r"\D", "", str(wa_id)) != OWNER_WA:
+    if re.sub(r"\D", "", str(wa_id)) not in OWNER_WA:
         return False
     word = (text or "").strip()
     if word in OWNER_WAIT_WORDS:
@@ -2423,7 +2429,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-24 owner order summary on WhatsApp"
+BUILD_MARKER = "2026-12-24 owner summary on two numbers"
 
 
 def open_minutes_between(start_ts, end_ts):
