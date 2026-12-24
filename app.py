@@ -2364,7 +2364,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-23 category menu, pass + premium"
+BUILD_MARKER = "2026-12-24 unreadable panel = temporary order ids"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -3040,11 +3040,17 @@ def counter_boot(recovery_status):
     except Exception:
         pass
     best = max(vals) if vals else 0
-    if recovery_status == "error":
-        # The panel could not be read at all: anything numeric could repeat a
-        # number already printed, so stop issuing numbers until it is readable.
+    if recovery_status in ("error", "no_pin", "no_state_line"):
+        # Nothing was read that can settle the counter: the panel call failed,
+        # there is no pinned panel, or the pin carries no state line. A number
+        # already printed could be handed out again - 1001 after a chat was
+        # cleared - so this process issues collision-proof temporary ids
+        # instead, and the real numbers resume after a boot that can read the
+        # panel. A duplicate order number on a paying customer is the worse
+        # failure, so the unknown case is the safe one.
         COUNTER_TRUSTED = False
-        log("order counter unreadable - ids will be temporary until the panel is read")
+        log("order counter unreadable (" + str(recovery_status)
+            + ") - ids will be temporary until the panel is read")
         return False
     COUNTER_TRUSTED = True
     counter["n"] = max(best, ORDER_START - 1)
@@ -4023,6 +4029,10 @@ def health():
         "configured": bool(WA_TOKEN and WA_PHONE_ID),
         "telegram_polling": POLL_TELEGRAM,
         "build": BUILD_MARKER,
+        # The commit this process was built from. Render injects it, so /health
+        # answers "what is deployed" without anyone remembering to edit a
+        # constant in the same commit they deploy.
+        "commit": (os.environ.get("RENDER_GIT_COMMIT") or "").strip()[:12],
         "late_guarantee": bool(LATE_GUARANTEE),
         "signature_enforced": bool(WA_APP_SECRET),
         "bot_enabled": state.get("bot_enabled"),
