@@ -2347,6 +2347,12 @@ def send_queue_nudge(order_id, rec, minutes):
             if post_order_card(order_id):
                 mid = card_msg_of(order_id)
                 note_nudge(order_id, "card reposted", mid)
+                # The new card id has to reach the panel now, or the next
+                # restart would repost the card a second time.
+                try:
+                    save_state_now()
+                except Exception as e:
+                    note_nudge(order_id, "card id not saved", mid, repr(e))
             else:
                 note_nudge(order_id, "no card to reply to", None)
         except Exception as e:
