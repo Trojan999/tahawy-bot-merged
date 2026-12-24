@@ -1,0 +1,4544 @@
+import telebot
+from telebot import types
+import time
+import threading
+from flask import Flask, request
+import os
+import html
+import json
+import base64
+import zlib
+import re
+import traceback
+import urllib.request
+from datetime import datetime, timedelta, date
+import zoneinfo
+
+TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+ADMIN = int(os.environ.get("ADMIN_ID", "5350498285"))
+WALLET = "01210111960"
+BINANCE = "570980785"
+MYNUM = "01210111960"
+PHOTO_URL = "https://i.postimg.cc/fbJj2Vvd/IMG-20261213-102758-019.jpg"
+ID_PHOTO_URL = "https://i.postimg.cc/3N1T4nNn/Screenshot-2026-12-13-21-08-32-596-com-google-android-googlequicksearchbox.jpg"
+BINANCE_PHOTO_URL = "https://i.postimg.cc/1XV5xdQ4/1797250061570.jpg"
+
+bot = telebot.TeleBot(TOKEN)
+data = {}
+app = Flask(__name__)
+
+@app.route('/')
+def home():
+    return "Bot is running!"
+
+def get_my_size():
+    total = 0
+    for root, dirs, files in os.walk("."):
+        if ".git" in root:
+            continue
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except:
+                pass
+    return total
+
+CASH = {"30UC": 40, "60UC": 55, "325UC": 280, "660UC": 570, "1800UC": 1425}
+USDT = {"30UC": "0.70", "60UC": "1", "325UC": "5", "660UC": "10.1", "1800UC": "25.3"}
+CAIRO_TZ = zoneinfo.ZoneInfo("Africa/Cairo")
+EL_ALAMEIN_LAT = 30.83
+EL_ALAMEIN_LNG = 28.95
+
+state = {"auto_mode": True, "bot_enabled": True, "maintenance_until": None, "skipped": set(), "prayer_cache_date": None, "prayer_times": {}, "panel_msg_id": None, "panel_ids": [], "admin_order_ids": []}
+PRAYER_NAMES_AR = {"Dhuhr": "الظهر", "Asr": "العصر", "Maghrib": "المغرب", "Isha": "العشاء"}
+
+def save_order_ids():
+    try:
+        with open("order_ids.json", "w") as f:
+            json.dump(state["admin_order_ids"], f)
+    except:
+        pass
+
+def load_order_ids():
+    try:
+        with open("order_ids.json", "r") as f:
+            state["admin_order_ids"] = json.load(f)
+    except:
+        state["admin_order_ids"] = []
+
+PANEL_IDS_FILE = "panel_ids.json"
+PANEL_IDS_MAX = 6
+
+def save_panel_ids():
+    try:
+        with open(PANEL_IDS_FILE, "w") as f:
+            json.dump(state["panel_ids"], f)
+    except Exception as e:
+        print("panel ids save failed", e)
+
+def load_panel_ids():
+    try:
+        with open(PANEL_IDS_FILE, "r") as f:
+            ids = json.load(f)
+        if isinstance(ids, list):
+            state["panel_ids"] = [int(x) for x in ids][-PANEL_IDS_MAX:]
+    except Exception:
+        pass
+
+def remember_panel_id(mid):
+    ids = [x for x in state["panel_ids"] if x != mid]
+    ids.append(mid)
+    state["panel_ids"] = ids[-PANEL_IDS_MAX:]
+    state["panel_msg_id"] = mid
+    save_panel_ids()
+
+# Telegram calls at recovery time get a hard wall-clock bound. The bot library's
+# own socket timeouts do not bound the whole call, and a call that never returns
+# parks this thread forever while everything else looks healthy.
+TELEGRAM_CALL_TIMEOUT = 20
+
+
+def _call_with_timeout(fn, *args, timeout=None, **kwargs):
+    """Run a Telegram call, giving up after `timeout` seconds (default: the constant)."""
+    limit = TELEGRAM_CALL_TIMEOUT if timeout is None else timeout
+    box = {}
+
+    def runner():
+        try:
+            box["result"] = fn(*args, **kwargs)
+        except Exception as e:  # noqa: BLE001 - reported to the caller below
+            box["error"] = e
+
+    worker = threading.Thread(target=runner, daemon=True)
+    worker.start()
+    worker.join(limit)
+    if worker.is_alive():
+        raise TimeoutError("telegram call did not return within %ss" % limit)
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
+def cleanup_panels():
+    """Delete every panel message we still know about, then forget them."""
+    with PANEL_LOCK:
+        return _cleanup_panels_locked()
+
+
+def _panel_ids_snapshot():
+    """Every panel message we know about: the ones we sent and the pinned one."""
+    ids = list(state["panel_ids"])
+    if state.get("panel_msg_id") and state["panel_msg_id"] not in ids:
+        ids.append(state["panel_msg_id"])
+    try:
+        chat = _call_with_timeout(bot.get_chat, ADMIN)
+        pinned = getattr(chat, "pinned_message", None)
+        if pinned and getattr(pinned, "message_id", None) not in ids:
+            ids.append(pinned.message_id)
+    except Exception as e:
+        print("panel cleanup get_chat failed", mask_text(e, 120))
+    return ids
+
+
+def _pinned_message_id():
+    try:
+        chat = _call_with_timeout(bot.get_chat, ADMIN)
+        pinned = getattr(chat, "pinned_message", None)
+        return getattr(pinned, "message_id", None) if pinned else None
+    except Exception as e:
+        print("panel pin lookup failed", mask_text(e, 120))
+        return None
+
+
+def _cleanup_panels_locked(keep_pinned=True):
+    """Delete the stray panels. The pinned one is the state of record: keep it.
+
+    Deleting it here is what left the admin chat with no panel at all after a
+    boot, and with it went the state line the next boot needed.
+    """
+    pinned = _pinned_message_id() if keep_pinned else None
+    kept = []
+    for mid in _panel_ids_snapshot():
+        if pinned is not None and mid == pinned:
+            kept.append(mid)
+            continue
+        try:
+            _call_with_timeout(bot.delete_message, ADMIN, mid)
+        except Exception as e:
+            print("panel delete failed", mid, mask_text(e, 120))
+            kept.append(mid)
+    state["panel_ids"] = kept[-PANEL_IDS_MAX:]
+    state["panel_msg_id"] = pinned if pinned in kept else None
+    save_panel_ids()
+
+load_order_ids()
+load_panel_ids()
+
+BOT_STATE_FILE = "bot_state.json"
+
+
+def save_bot_state():
+    """Persist the switches the panel controls, so a restart does not silently reopen the store."""
+    try:
+        with open(BOT_STATE_FILE, "w") as f:
+            json.dump(
+                {
+                    "auto_mode": state.get("auto_mode", True),
+                    "bot_enabled": state.get("bot_enabled", True),
+                    "maintenance_until": state["maintenance_until"].isoformat()
+                    if state.get("maintenance_until")
+                    else None,
+                    "skipped": sorted(state.get("skipped") or []),
+                    # The order counter lives here as well as on the panel: the
+                    # panel is only redrawn when he acts, so a restart must not
+                    # take its number from a stale panel and reuse an order id.
+                    "order_counter": int(counter.get("n", 0)),
+                },
+                f,
+            )
+    except Exception as e:
+        print("bot state save failed", e)
+
+
+def load_bot_state():
+    try:
+        with open(BOT_STATE_FILE, "r") as f:
+            d = json.load(f)
+    except Exception:
+        return
+    try:
+        if "auto_mode" in d:
+            state["auto_mode"] = bool(d["auto_mode"])
+        if "bot_enabled" in d:
+            state["bot_enabled"] = bool(d["bot_enabled"])
+        if d.get("maintenance_until"):
+            state["maintenance_until"] = datetime.fromisoformat(d["maintenance_until"])
+        if isinstance(d.get("skipped"), list):
+            state["skipped"] = set(d["skipped"])
+        if "order_counter" in d:
+            # The counter itself is defined further down the file; keep the
+            # number here and let it be applied where the counter exists.
+            try:
+                with counter_lock:
+                    counter["n"] = max(int(counter.get("n", 0)), int(d["order_counter"]))
+            except NameError:
+                globals().setdefault("_PENDING_COUNTER", int(d["order_counter"]))
+        print("bot state loaded", state["auto_mode"], state["bot_enabled"], state["maintenance_until"])
+    except Exception as e:
+        print("bot state load failed", e)
+
+
+STATE_PREFIX = "state:"
+
+
+WA_SESSION_FIELDS = ("step", "name", "pkg", "pubg", "pubg_pending", "id_confirmed",
+                     "amount", "amount_ok", "sender", "sender_pending", "proof_type",
+                     "proof_media_id", "order_id", "ocr_amount", "ocr_package", "ts")
+WA_SESSION_PERSIST_MAX = 5
+WA_SESSION_IDLE_STEPS = ("menu", "done", "closed")
+# A customer on WhatsApp puts the phone down and comes back. Within this window
+# he resumes exactly where he stopped, across a deploy too; past it the order
+# starts fresh, because the screenshot and the price may have moved.
+WA_SESSION_TTL_MIN = 30
+
+
+def _pack_wa_sessions():
+    """The conversations worth surviving a restart: mid-flow, newest last.
+
+    The transfer screenshot itself is never packed - only its media id, which
+    is enough to fetch it again when the order is created.
+    """
+    out = []
+    try:
+        with wa_state_lock:
+            for wa_id, sess in wa_state.items():
+                if sess.get("step") in WA_SESSION_IDLE_STEPS or not sess.get("step"):
+                    continue
+                item = {"id": wa_id}
+                for f in WA_SESSION_FIELDS:
+                    if sess.get(f) is not None:
+                        item[f] = sess[f]
+                out.append(item)
+    except Exception as e:
+        print("session pack failed", repr(e)[:120], flush=True)
+        return []
+    return out[-WA_SESSION_PERSIST_MAX:]
+
+
+def _unpack_wa_sessions(items):
+    """Restore packed conversations. A live session in this process wins."""
+    try:
+        with wa_state_lock:
+            for item in items:
+                wa_id = item.get("id")
+                if not wa_id:
+                    continue
+                cur = wa_state.get(wa_id)
+                if cur and cur.get("step") not in WA_SESSION_IDLE_STEPS:
+                    continue
+                sess = {f: item[f] for f in WA_SESSION_FIELDS if item.get(f) is not None}
+                if "step" not in sess:
+                    continue
+                wa_state[wa_id] = sess
+    except Exception as e:
+        print("session restore failed", repr(e)[:120], flush=True)
+
+
+ORDERS_PERSIST_MAX = 8
+orders = {}
+orders_lock = threading.Lock()
+
+
+ORDER_FIELDS = ("status", "pkg", "pubg", "wa", "amount", "ts",
+                "key", "paid_at", "late")
+
+
+def _pack_orders():
+    """The order record that must survive a restart and the message cleanup."""
+    try:
+        with orders_lock:
+            keys = list(orders)[-ORDERS_PERSIST_MAX:]
+            out = {}
+            for k in keys:
+                rec = orders[k]
+                out[k] = {
+                    "s": rec.get("status", "open"),
+                    "p": str(rec.get("pkg", ""))[:12],
+                    "u": str(rec.get("pubg", ""))[:15],
+                    "w": str(rec.get("wa", ""))[:8],
+                    "a": rec.get("amount"),
+                    "t": str(rec.get("ts", ""))[:5],
+                    "b": str(rec.get("who", ""))[:12],
+                    # Who to answer on, and when his transfer was confirmed:
+                    # the late rule counts from this moment and has to survive
+                    # a deploy, otherwise the clock starts again every restart.
+                    "k": str(rec.get("key", ""))[:24],
+                    "pa": int(rec.get("paid_at") or 0),
+                    "lt": int(rec.get("late") or 0),
+                    # The card's message id, so a nudge can still be a reply to
+                    # the order after a restart instead of a loose message.
+                    "m": int(card_msg_of(k) or 0),
+                }
+            return out
+    except Exception as e:
+        print("orders pack failed", repr(e)[:120], flush=True)
+        return {}
+
+
+def _unpack_orders(packed):
+    try:
+        with orders_lock:
+            for oid, val in packed.items():
+                if isinstance(val, dict) and val.get("m"):
+                    # Restored before the skip below: the card id is useful even
+                    # when the order record is already in memory.
+                    remember_card_msg(oid, val.get("m"))
+                if oid in orders:
+                    continue
+                if isinstance(val, dict):
+                    orders[oid] = {
+                        "status": val.get("s", "open"),
+                        "pkg": val.get("p", ""),
+                        "pubg": val.get("u", ""),
+                        "wa": val.get("w", ""),
+                        "amount": val.get("a"),
+                        "ts": val.get("t", ""),
+                        "who": val.get("b", ""),
+                        "key": val.get("k", ""),
+                        "paid_at": int(val.get("pa") or 0),
+                        "late": int(val.get("lt") or 0),
+                    }
+                else:
+                    orders[oid] = {"status": val}
+    except Exception as e:
+        print("orders restore failed", repr(e)[:120], flush=True)
+
+
+def record_order(order_id, pkg="", pubg="", wa_id="", amount=None):
+    """Open an order and keep what the shop needs to answer questions later."""
+    try:
+        note_activity()
+    except Exception:
+        pass
+    with orders_lock:
+        rec = orders.setdefault(order_id, {})
+        rec["status"] = rec.get("status") or "open"
+        rec["pkg"] = pkg
+        rec["pubg"] = pubg
+        rec["wa"] = mask(wa_id)
+        rec["amount"] = amount
+        rec["ts"] = time.strftime("%H:%M")
+        # The full key is what a message to this customer needs; the masked one
+        # above is what a human may read. The moment the order is open is the
+        # moment the transfer was confirmed, and the late clock starts here.
+        rec["key"] = str(wa_id or "")[:24]
+        rec["paid_at"] = int(time.time())
+
+
+# ---------------------------------------------------------------- customers
+# What a returning customer ordered with last time. The panel carrier cannot
+# hold a directory - measured, it tops out around 25 customers - so the
+# directory lives as a JSON document in the admin chat. Telegram keeps the file,
+# so it survives deploys and spin-downs, and only its id rides in the panel.
+CUSTOMERS_MAX = 300
+CUSTOMERS_OFFER_DAYS = 180
+# Where the customer directory file is kept, if anywhere. Empty means it is not
+# written out at all: the list lives only in this process, and after a restart a
+# returning customer is simply asked for his id again. A private channel or group
+# id here keeps the memory across restarts without leaving a file in the admin
+# chat, which is the chat his customers' orders already land in.
+CUSTOMERS_CHAT = str(os.environ.get("CUSTOMERS_CHAT") or "").strip()
+# Kill switch for the returning-customer offers: set WA_OFFER_LAST=0 in the
+# environment and every customer is asked to type, exactly as before.
+WA_OFFER_LAST = os.environ.get("WA_OFFER_LAST", "1").strip().lower() not in ("0", "false", "no")
+customers = {}
+customers_lock = threading.Lock()
+customers_doc = {"file_id": None, "msg_id": None}
+
+
+def customers_get(wa_id):
+    with customers_lock:
+        rec = customers.get(str(wa_id))
+        return dict(rec) if rec else None
+
+
+def customers_apply(d):
+    if not isinstance(d, dict):
+        return False
+    c = d.get("c")
+    if not isinstance(c, dict):
+        return False
+    with customers_lock:
+        for k, v in c.items():
+            if isinstance(v, dict):
+                customers[str(k)] = {kk: vv for kk, vv in v.items() if isinstance(kk, str)}
+    try:
+        if d.get("n"):
+            counter["n"] = max(int(counter.get("n") or 0), int(d["n"]))
+    except Exception:
+        pass
+    return True
+
+
+def customers_payload():
+    with customers_lock:
+        return {"v": 1,
+                "n": int(counter.get("n") or 0),
+                "c": {k: {kk: vv for kk, vv in v.items() if vv} for k, v in customers.items()}}
+
+
+def customers_save():
+    """Upload the directory as a document in the admin chat, keep its id.
+
+    The pointer is written into the panel before the old copy is deleted, so a
+    crash in between can never leave the directory pointing at nothing.
+    """
+    try:
+        raw = json.dumps(customers_payload(), ensure_ascii=False,
+                         separators=(",", ":")).encode()
+    except Exception as e:
+        log("customers encode failed", repr(e)[:100])
+        return False
+    if not CUSTOMERS_CHAT:
+        # No archive chat set: keep the list in memory only. Nothing is posted,
+        # so no file appears in front of him.
+        return True
+    old_msg = customers_doc.get("msg_id")
+    try:
+        msg = _call_with_timeout(bot.send_document, CUSTOMERS_CHAT, ("customers.json", raw),
+                                 disable_notification=True)
+    except Exception as e:
+        log("customers save failed", repr(e)[:120])
+        return False
+    fid = getattr(getattr(msg, "document", None), "file_id", None)
+    if not fid:
+        log("customers save: telegram returned no file id")
+        return False
+    customers_doc["file_id"] = fid
+    customers_doc["msg_id"] = getattr(msg, "message_id", None)
+    try:
+        save_state_now()
+    except Exception as e:
+        log("customers pointer not saved", repr(e)[:100])
+    if old_msg and old_msg != customers_doc.get("msg_id"):
+        try:
+            bot.delete_message(CUSTOMERS_CHAT, old_msg)
+        except Exception:
+            pass
+    log("customers saved:", len(customers))
+    return True
+
+
+def customers_load():
+    """Read the directory back from Telegram. Called once after recovery."""
+    fid = customers_doc.get("file_id")
+    if not fid:
+        return False
+    try:
+        f = _call_with_timeout(bot.get_file, fid)
+        path = getattr(f, "file_path", None)
+        if not path:
+            log("customers load: no file path")
+            return False
+        r = requests.get("https://api.telegram.org/file/bot" + TOKEN + "/" + path, timeout=20)
+        if r.status_code >= 300:
+            log("customers download failed", r.status_code)
+            return False
+        ok = customers_apply(json.loads(r.content.decode("utf-8")))
+        log("customers loaded:", len(customers))
+        return ok
+    except Exception as e:
+        log("customers load failed", repr(e)[:120])
+        return False
+
+
+def customers_cleanup_old():
+    """Delete the directory file this bot used to leave in the admin chat.
+
+    Runs after the list has been read back into memory, so removing the file
+    cannot lose anything. The pointer is cleared and the panel is rewritten in
+    place, so the next restart does not look for it again.
+    """
+    mid = customers_doc.get("msg_id")
+    if not mid:
+        return False
+    try:
+        bot.delete_message(ADMIN, mid)
+        log("customers file removed from the admin chat")
+    except Exception as e:
+        log("customers file delete failed", repr(e)[:120])
+        return False
+    customers_doc["msg_id"] = None
+    customers_doc["file_id"] = None
+    try:
+        save_state_now()
+    except Exception as e:
+        log("customers pointer clear failed", repr(e)[:100])
+    return True
+
+
+def customers_remember(wa_id, pid=None, sender=None):
+    """Remember what this number ordered with last time, then save."""
+    wa_id = str(wa_id or "")
+    if not wa_id:
+        return False
+    now = int(time.time())
+    with customers_lock:
+        rec = customers.setdefault(wa_id, {})
+        rec["n"] = int(rec.get("n") or 0) + 1
+        if pid:
+            rec["p"] = str(pid)
+            rec["pt"] = now
+        if sender:
+            rec["s"] = str(sender)
+            rec["st"] = now
+        rec["t"] = now
+        if len(customers) > CUSTOMERS_MAX:
+            keep = sorted(customers, key=lambda k: customers[k].get("t") or 0)
+            for k in keep[:len(customers) - CUSTOMERS_MAX]:
+                customers.pop(k, None)
+    return customers_save()
+
+
+def customer_history_line(wa_id):
+    """One plain line for the card. No judgement, no flags, no colours."""
+    rec = customers_get(wa_id) or {}
+    try:
+        done = int(rec.get("n") or 0)
+    except Exception:
+        done = 0
+    if done <= 0:
+        return "🧾 عميل جديد"
+    word = "أوردر" if done == 1 else "أوردرات"
+    return "🧾 عميل قديم — " + str(done) + " " + word + "، آخر مرة " + _age_text(rec.get("t"))
+
+
+def _age_text(ts):
+    try:
+        days = int((time.time() - int(ts)) // 86400)
+    except Exception:
+        return ""
+    if days <= 0:
+        return "النهاردة"
+    if days == 1:
+        return "امبارح"
+    if days == 2:
+        return "من يومين"
+    if days <= 10:
+        return "من " + str(days) + " أيام"
+    if days < 30:
+        return "من " + str(days) + " يوم"
+    months = days // 30
+    return "من شهر" if months == 1 else "من " + str(months) + " شهور"
+
+
+def _too_old(ts):
+    try:
+        return (time.time() - int(ts)) > CUSTOMERS_OFFER_DAYS * 86400
+    except Exception:
+        return True
+
+
+def offer_last_id(wa_id, s, pkg):
+    """Offer the id he used last time, with how old it is, as a question."""
+    if not WA_OFFER_LAST:
+        return False
+    rec = customers_get(wa_id) or {}
+    pid = str(rec.get("p") or "")
+    ts = rec.get("pt") or rec.get("t")
+    if not pid or _too_old(ts):
+        return False
+    s["step"] = "offer_id"
+    send_buttons(
+        wa_id,
+        "✅ اخترت " + PRODUCT_LABEL.get(pkg, str(pkg)) + " — " + str(PRICE.get(pkg)) + " جنيه\n\n"
+        "الـ ID اللي استخدمته قبل كده:\n\n" + pid + "\n\n"
+        "آخر مرة: " + _age_text(ts) + "\n\nهو نفسه؟",
+        [("lastid_yes", "✅ أيوه"), ("lastid_no", "❌ لأ، هكتبه")],
+    )
+    return True
+
+
+def offer_last_sender(wa_id, s):
+    """Offer the number he transferred from last time, with its age."""
+    if not WA_OFFER_LAST:
+        return False
+    rec = customers_get(wa_id) or {}
+    snd = str(rec.get("s") or "")
+    ts = rec.get("st") or rec.get("t")
+    if not snd or _too_old(ts):
+        return False
+    s["step"] = "offer_sender"
+    send_buttons(
+        wa_id,
+        "تمام ✅ وصل الاسكرين\n\n"
+        "الرقم اللي حوّلت منو قبل كده:\n\n" + snd + "\n\n"
+        "آخر مرة: " + _age_text(ts) + "\n\nهو نفسه؟",
+        [("lastsnd_yes", "✅ أيوه"), ("lastsnd_no", "❌ لأ، هكتبه")],
+    )
+    return True
+
+
+def order_status(order_id):
+    with orders_lock:
+        return (orders.get(order_id) or {}).get("status")
+
+
+def set_order_status(order_id, status):
+    with orders_lock:
+        rec = orders.setdefault(order_id, {})
+        rec["status"] = status
+
+
+def state_payload(level=0):
+    """The state of record. `level` trims it to fit the panel's 4096 characters."""
+    # Short tails, not full ids: a wamid is ~50 characters and twenty of them
+    # push the sessions out of the panel. Ten characters still identify a
+    # redelivery, which is all this list is for.
+    seen_part = ([m[-10:] for m in seen[-SEEN_PERSIST_MAX:]] if level == 0
+                 else ([m[-10:] for m in seen[-5:]] if level == 1 else []))
+    order_msgs_part = list(state.get("admin_order_ids") or [])[-ORDER_MSGS_PERSIST_MAX:]
+    if level >= 2:
+        order_msgs_part = order_msgs_part[-10:]
+    if level >= 3:
+        order_msgs_part = order_msgs_part[-5:]
+    sessions_part = _pack_wa_sessions() if level < 3 else []
+    orders_part = _pack_orders()
+    if level >= 3:
+        orders_part = {k: orders_part[k] for k in list(orders_part)[-6:]}
+    return {
+        "v": 1,
+        "auto_mode": bool(state.get("auto_mode", True)),
+        "bot_enabled": bool(state.get("bot_enabled", True)),
+        "maintenance_until": state["maintenance_until"].isoformat()
+        if state.get("maintenance_until")
+        else None,
+        "skipped": sorted(state.get("skipped") or []),
+        # The order number counter rides along, so a restart cannot hand the
+        # same number to a second order.
+        "order_counter": int(counter.get("n", 0)),
+        # Recent inbound message ids ride along too, so a message Meta
+        # redelivers around a restart is not processed a second time.
+        "seen": seen_part,
+        # Conversations in progress, so a customer who already sent his proof
+        # does not fall back to the menu after a restart.
+        "wa_sessions": sessions_part,
+        # The order messages the admin chat is holding, so the cleanup that
+        # deletes the oldest ones still works after a restart.
+        "order_msgs": order_msgs_part,
+        # Order status, so a confirm button cannot fire twice - not even across
+        # a restart.
+        "orders": orders_part,
+        # Where the customer directory lives: a document in the admin chat.
+        "cust": {"f": customers_doc.get("file_id"), "m": customers_doc.get("msg_id")}
+        if customers_doc.get("file_id")
+        else {},
+    }
+
+
+def state_line(level=0, spoiler=False):
+    """Machine-readable line carried inside the pinned panel message.
+
+    Telegram bots cannot read chat history, so after a restart the only message
+    the bot can still find is the pinned one. The panel holds the pin, so the
+    state rides on it as this single JSON line - never parsed from the wording.
+    """
+    raw = STATE_PREFIX + " " + json.dumps(state_payload(level), ensure_ascii=False)
+    if spoiler:
+        # Hidden until tapped: the line has to stay in the message because it is
+        # the state of record, but it should not be in his face.
+        return "\n\n" + '<span class="tg-spoiler">' + html.escape(raw, quote=False) + "</span>"
+    return "\n\n" + raw
+
+
+def apply_state_payload(d):
+    try:
+        if "auto_mode" in d:
+            state["auto_mode"] = bool(d["auto_mode"])
+        if "bot_enabled" in d:
+            state["bot_enabled"] = bool(d["bot_enabled"])
+        mu = d.get("maintenance_until")
+        state["maintenance_until"] = datetime.fromisoformat(mu) if mu else None
+        if isinstance(d.get("skipped"), list):
+            state["skipped"] = set(d["skipped"])
+        if "order_counter" in d:
+            # never move the counter backwards: a stale panel must not reuse a number
+            counter["n"] = max(int(counter.get("n", 0)), int(d["order_counter"]))
+        if isinstance(d.get("seen"), list):
+            with seen_lock:
+                for mid in d["seen"]:
+                    if mid and mid not in seen_tails:
+                        seen_tails.add(mid)
+                if len(seen_tails) > 500:
+                    seen_tails.clear()
+        if isinstance(d.get("wa_sessions"), list):
+            _unpack_wa_sessions(d["wa_sessions"])
+        if isinstance(d.get("orders"), dict):
+            _unpack_orders(d["orders"])
+        if isinstance(d.get("cust"), dict) and d["cust"].get("f"):
+            customers_doc["file_id"] = d["cust"]["f"]
+            customers_doc["msg_id"] = d["cust"].get("m")
+        if isinstance(d.get("order_msgs"), list):
+            ids = [int(x) for x in d["order_msgs"] if isinstance(x, int) or str(x).isdigit()]
+            merged = list(state.get("admin_order_ids") or [])
+            for mid in ids:
+                if mid not in merged:
+                    merged.append(mid)
+            state["admin_order_ids"] = merged[-100:]
+        return True
+    except Exception as e:
+        print("state payload apply failed", e)
+        return False
+
+
+def load_state_from_panel():
+    """Recover the switches from the pinned panel after a restart.
+
+    Returns one of:
+      "recovered"     - the state line was read and applied
+      "no_pin"        - the admin chat has no pinned message (nothing to read)
+      "no_state_line" - a pinned message exists but carries no state line
+      "error"         - the Telegram call itself failed (worth retrying)
+    """
+    try:
+        chat = _call_with_timeout(bot.get_chat, ADMIN)
+        pinned = getattr(chat, "pinned_message", None)
+        text = getattr(pinned, "text", None) or getattr(pinned, "caption", None) or ""
+    except Exception as e:
+        rlog("state recovery: telegram call failed:", repr(e)[:200])
+        return "error"
+    if not pinned:
+        rlog("state recovery: admin chat has no pinned message")
+        return "no_pin"
+    payload = carrier_decode(text)
+    if payload is not None:
+        try:
+            ok = apply_state_payload(payload)
+        except Exception as e:
+            rlog("state recovery parse failed:", repr(e)[:200])
+            return "no_state_line"
+        rlog("state recovered from panel:", ok, state["auto_mode"], state["bot_enabled"], state["maintenance_until"])
+        return "recovered"
+    for line in text.split("\n"):
+        line = line.strip()
+        if line.startswith(STATE_PREFIX):
+            raw = line[len(STATE_PREFIX):].strip()
+            try:
+                ok = apply_state_payload(json.loads(raw))
+            except Exception as e:
+                rlog("state recovery parse failed:", repr(e)[:200])
+                return "no_state_line"
+            rlog("state recovered from panel:", ok, state["auto_mode"], state["bot_enabled"], state["maintenance_until"])
+            return "recovered"
+    rlog("state recovery: pinned message carries no state line")
+    return "no_state_line"
+
+
+load_bot_state()
+
+
+def state_saver():
+    while True:
+        time.sleep(15)
+        try:
+            save_bot_state()
+        except Exception:
+            pass
+
+
+threading.Thread(target=state_saver, daemon=True).start()
+
+def cleanup_old_orders():
+    if len(state["admin_order_ids"]) >= 100:
+        to_delete = state["admin_order_ids"][:50]
+        state["admin_order_ids"] = state["admin_order_ids"][50:]
+        save_order_ids()
+        for mid in to_delete:
+            try:
+                bot.delete_message(ADMIN, mid)
+                time.sleep(0.1)
+            except:
+                pass
+
+def fetch_prayer_times():
+    today = date.today()
+    if state["prayer_cache_date"] == today and state["prayer_times"]:
+        return state["prayer_times"]
+    try:
+        url = f"https://api.aladhan.com/v1/timings/{today.strftime('%d-%m-%Y')}?latitude={EL_ALAMEIN_LAT}&longitude={EL_ALAMEIN_LNG}&method=5&timezonestring=Africa/Cairo"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            j = json.loads(r.read().decode())
+        timings = j["data"]["timings"]
+        res = {}
+        for k in ["Dhuhr", "Asr", "Maghrib", "Isha"]:
+            hh, mm = timings[k].split(":")[:2]
+            dt = datetime(today.year, today.month, today.day, int(hh), int(mm), tzinfo=CAIRO_TZ)
+            res[k] = dt
+        state["prayer_times"] = res
+        state["prayer_cache_date"] = today
+        state["skipped"] = {s for s in state["skipped"] if s.startswith(str(today))}
+        return res
+    except Exception as e:
+        print("prayer fetch error", e)
+        res = {}
+        fallback = {"Dhuhr": (12, 45), "Asr": (15, 55), "Maghrib": (18, 15), "Isha": (19, 40)}
+        for k, (h, m) in fallback.items():
+            res[k] = datetime(today.year, today.month, today.day, h, m, tzinfo=CAIRO_TZ)
+        state["prayer_times"] = res
+        state["prayer_cache_date"] = today
+        return res
+
+def now_cairo():
+    return datetime.now(CAIRO_TZ)
+
+def get_closure_status():
+    now = now_cairo()
+    if not state["bot_enabled"]:
+        return True, "manual", None, None
+    if not state["auto_mode"]:
+        if state["maintenance_until"] and now < state["maintenance_until"]:
+            left = int((state["maintenance_until"] - now).total_seconds())
+            return True, "maintenance", left, None
+        return False, None, None, None
+    if state["maintenance_until"] and now < state["maintenance_until"]:
+        left = int((state["maintenance_until"] - now).total_seconds())
+        return True, "maintenance", left, None
+    if now.hour < 9:
+        open_time = now.replace(hour=9, minute=0, second=0, microsecond=0)
+        left = int((open_time - now).total_seconds())
+        return True, "night", left, None
+    if now.hour >= 23:
+        open_time = (now + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
+        left = int((open_time - now).total_seconds())
+        return True, "night", left, None
+    prayers = fetch_prayer_times()
+    for k, pt in prayers.items():
+        end = pt + timedelta(minutes=20)
+        if pt <= now < end:
+            key = f"{now.date()}_{k}"
+            if key in state["skipped"]:
+                continue
+            left = int((end - now).total_seconds())
+            return True, "prayer", left, k
+    return False, None, None, None
+
+def fmt_left(sec):
+    if sec is None:
+        return ""
+    sec = max(0, int(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h} ساعة و {m:02d} دقيقة"
+    return f"{m:02d}:{s:02d} دقيقة"
+
+WA_CONFIRM_ID = os.environ.get("WA_CONFIRM_ID", "1").strip().lower() not in ("0", "false", "no")
+WA_CHECK_AMOUNT = os.environ.get("WA_CHECK_AMOUNT", "1").strip().lower() not in ("0", "false", "no")
+# Read the amount and the package off the transfer screenshot itself. Needs
+# Tesseract in the image, so it is off unless the service has it.
+WA_RECEIPT_OCR = os.environ.get("WA_RECEIPT_OCR", "0").strip().lower() not in ("0", "false", "no")
+
+
+def customer_closed_text():
+    closed, reason, left, prayer = get_closure_status()
+    t = "مرحبًا بك في TAHAWY STORE\n\n"
+    t += "هام: علمًا أن مواعيد العمل الرسمية من الساعة 9 صباحًا حتى الساعة 11 مساءً\n\n"
+    t += "نعتذر، جارٍ العمل على التطوير لتقديم خدمة أفضل لك\n"
+    if left is not None:
+        if reason == "night":
+            t += f"\n⏳ باقي على فتح المتجر: {fmt_left(left)}\n"
+        elif reason == "prayer":
+            t += f"\n⏳ باقي من وقت التوقف: {fmt_left(left)}\n"
+        else:
+            t += f"\n⏳ المتبقي من وقت التوقف: {fmt_left(left)}\n"
+    t += "\nيرجى المحاولة مرة أخرى بعد قليل."
+    return t
+
+def send_closed_to_customer(cid):
+    m = types.InlineKeyboardMarkup()
+    m.add(types.InlineKeyboardButton("🛟 التواصل مع الدعم", url=SUPPORT_LINK))
+    m.add(types.InlineKeyboardButton("🔄 المحاولة مرة أخرى", callback_data="main"))
+    try:
+        bot.send_message(cid, customer_closed_text(), reply_markup=m)
+    except:
+        pass
+
+def is_customer_blocked(uid):
+    if uid == ADMIN:
+        return False
+    closed, _, _, _ = get_closure_status()
+    return closed
+
+def admin_status_line():
+    closed, reason, left, prayer = get_closure_status()
+    if not state["bot_enabled"]:
+        return "🔴 حالة البوت: متوقف نهائي"
+    if state["maintenance_until"] and now_cairo() < state["maintenance_until"]:
+        return f"🟡 حالة البوت: صيانة\n⏳ المتبقي: {fmt_left(left)}"
+    if closed and reason in ["prayer", "night"]:
+        if reason == "prayer":
+            return f"🔴 حالة البوت: متوقف مؤقتًا\n⏳ المتبقي: {fmt_left(left)}"
+        return f"🔴 حالة البوت: متوقف مؤقتًا - خارج مواعيد العمل\n⏳ باقي على الفتح: {fmt_left(left)}"
+    if not state["auto_mode"]:
+        return "🟣 حالة البوت: يدوي - يعمل 24 ساعة"
+    return "🟢 حالة البوت: يعمل تلقائي"
+
+def admin_panel_markup():
+    m = types.InlineKeyboardMarkup()
+    closed, reason, left, prayer = get_closure_status()
+    if closed and reason == "prayer":
+        m.add(types.InlineKeyboardButton("🔓 تخطي التوقف للصلاة", callback_data="adm_skip_prayer"))
+    m.add(types.InlineKeyboardButton("🟢 تفعيل الوضع الاوتوماتيكي", callback_data="adm_auto_on"))
+    m.add(types.InlineKeyboardButton("🟣 إيقاف الوضع الاوتوماتيكي", callback_data="adm_auto_off"))
+    m.add(types.InlineKeyboardButton("🟡 20 دقيقة صيانة", callback_data="adm_maintenance_20"))
+    if state["maintenance_until"] and now_cairo() < state["maintenance_until"]:
+        left2 = int((state["maintenance_until"] - now_cairo()).total_seconds())
+        white_text = f"⚪ الحالة والوقت المتبقي للصيانة: {fmt_left(left2)}"
+    elif closed and reason == "prayer":
+        white_text = f"⚪ باقي من توقف الصلاة: {fmt_left(left)}"
+    elif closed and reason == "night":
+        white_text = f"⚪ باقي على فتح المتجر: {fmt_left(left)}"
+    elif not state["bot_enabled"]:
+        white_text = "⚪ حالة البوت: متوقف نهائي"
+    elif not state["auto_mode"]:
+        white_text = "⚪ حالة البوت: يدوي - شغال 24 ساعة"
+    else:
+        white_text = "⚪ حالة البوت: شغال تلقائي"
+    m.add(types.InlineKeyboardButton(white_text, callback_data="adm_maintenance_left"))
+    m.add(types.InlineKeyboardButton("🔴 إيقاف البوت نهائي", callback_data="adm_bot_off"))
+    return m
+
+PANEL_LOCK = threading.RLock()
+
+
+def send_admin_panel(text_prefix="لوحة تحكم البوت"):
+    # The panel is the state of record and it is written from the Telegram
+    # thread and from Flask request threads. Without this lock two redraws can
+    # delete each other's message and leave two panels, or none.
+    with PANEL_LOCK:
+        return _send_admin_panel_locked(text_prefix)
+
+
+def save_state_now():
+    """Write the state carrier to the pinned panel in place: one edit, no new
+    message, nothing for the admin chat to scroll past.
+
+    Called after every customer message, because the panel used to be rewritten
+    only on order events: a deploy in the middle of a conversation then lost
+    whatever step the customer was on.
+    """
+    mid = state.get("panel_msg_id")
+    editor = getattr(bot, "edit_message_text", None)
+    if not mid or editor is None:
+        return False
+    text = None
+    for level in (0, 1, 2, 3):
+        candidate = _compose_panel("", level)
+        if len(candidate) <= PANEL_CHAR_BUDGET:
+            text = candidate
+            break
+    if text is None:
+        text = html.escape(panel_face_line(), quote=False) + carrier_encode(pack_state(min_state_payload()))
+    with PANEL_LOCK:
+        try:
+            _call_with_timeout(editor, text=text, chat_id=ADMIN, message_id=mid,
+                               reply_markup=admin_panel_markup(), parse_mode="HTML")
+            return True
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                return True
+            log("panel edit failed", repr(e)[:120])
+            try:
+                return send_admin_panel()
+            except Exception as e2:
+                log("PANEL WRITE FAILED - state of record not persisted", repr(e2)[:120])
+                return False
+
+
+PANEL_MAX = 3800  # Telegram's hard limit is 4096; leave room for the markup
+
+
+def panel_face_line():
+    """The one line a partner sees. Plain Arabic, the way he would say it."""
+    closed, reason, left, prayer = get_closure_status()
+    if not state["bot_enabled"]:
+        return "🔴 المتجر متوقف"
+    if state["maintenance_until"] and now_cairo() < state["maintenance_until"]:
+        return "🔧 صيانة — باقي " + fmt_left(left)
+    if closed and reason == "prayer":
+        return "🕌 متوقف مؤقتًا للصلاة — باقي " + fmt_left(left)
+    if closed and reason == "night":
+        return "🌙 المتجر مقفول — يفتح بعد " + fmt_left(left)
+    if not state["auto_mode"]:
+        return "🟣 المتجر شغال — يدوي"
+    return "🟢 المتجر شغال"
+
+
+# The panel has to read as one plain line, but after a restart the pinned
+# message is the only thing a bot can read back. So the state of record rides on
+# that same line as zero-width characters: nothing to look at in the chat, and
+# exact on the wire. Three carrier characters hold one base64 character.
+CARRIER_CHARS = ("\u200b", "\u200c", "\u200d", "\u2060")
+PANEL_CHAR_BUDGET = 3900  # Telegram's hard limit is 4096
+
+
+def pack_state(payload):
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(zlib.compress(raw, 9)).decode().rstrip("=")
+
+
+B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+
+def carrier_encode(text):
+    """Base64 text as invisible characters: three carrier chars per symbol."""
+    out = []
+    for ch in text:
+        v = B64_ALPHABET.index(ch)
+        out.append(CARRIER_CHARS[(v >> 4) & 3])
+        out.append(CARRIER_CHARS[(v >> 2) & 3])
+        out.append(CARRIER_CHARS[v & 3])
+    return "".join(out)
+
+
+def carrier_decode(blob):
+    vals = [CARRIER_CHARS.index(ch) for ch in (blob or "") if ch in CARRIER_CHARS]
+    if not vals or len(vals) % 3:
+        return None
+    chars = []
+    for i in range(0, len(vals), 3):
+        chars.append(B64_ALPHABET[(vals[i] << 4) | (vals[i + 1] << 2) | vals[i + 2]])
+    try:
+        s = "".join(chars)
+        raw = zlib.decompress(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)))
+        payload = json.loads(raw.decode())
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def min_state_payload():
+    """Only the switches: the floor when even the trimmed state will not fit."""
+    return {
+        "v": 1,
+        "auto_mode": bool(state.get("auto_mode", True)),
+        "bot_enabled": bool(state.get("bot_enabled", True)),
+        "maintenance_until": state["maintenance_until"].isoformat()
+        if state.get("maintenance_until")
+        else None,
+        "skipped": sorted(state.get("skipped") or []),
+    }
+
+
+def _compose_panel(text_prefix, level):
+    # One line, exactly: the status a partner reads. Nothing else is visible.
+    return html.escape(panel_face_line(), quote=False) + carrier_encode(pack_state(state_payload(level)))
+
+
+def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت", visible_state=False):
+    # Snapshot before the send: the old panels are deleted only after the new
+    # one exists and is pinned, so a failed send can never leave none behind.
+    old_ids = _panel_ids_snapshot()
+    cleanup_panels()
+    face = html.escape(panel_face_line(), quote=False)
+    verify = True
+    if visible_state:
+        # Only if Telegram ever strips the invisible carrier: a plain, bounded
+        # state line under the status line keeps restarts working.
+        text = face + "\n\n" + state_line(3)
+        verify = False
+    else:
+        text = None
+        for level in (0, 1, 2, 3):
+            candidate = _compose_panel(text_prefix, level)
+            if len(candidate) <= PANEL_CHAR_BUDGET:
+                text = candidate
+                break
+        if text is None:
+            # Even the trimmed state is too big. Keep the status line and carry
+            # only the switches: the panel must never approach Telegram's 4096
+            # limit, because a panel that cannot be sent is a silent outage.
+            text = face + carrier_encode(pack_state(min_state_payload()))
+            log("panel over budget, carrying the switches only", len(text))
+    try:
+        msg = bot.send_message(ADMIN, text, reply_markup=admin_panel_markup(), parse_mode="HTML")
+    except Exception as e:
+        print("panel send failed", e)
+        try:
+            # No parse mode: the carrier needs no markup, only the text.
+            msg = bot.send_message(ADMIN, face + carrier_encode(pack_state(state_payload(3))),
+                                   reply_markup=admin_panel_markup())
+            log("panel fell back to plain text after a send failure")
+        except Exception as e2:
+            log("PANEL WRITE FAILED - state of record not persisted", repr(e2)[:120])
+            return False
+    remember_panel_id(msg.message_id)
+    try:
+        bot.pin_chat_message(ADMIN, msg.message_id, disable_notification=True)
+    except Exception as e:
+        print("panel pin failed", e)
+    if verify:
+        # Telegram stores text verbatim, but the panel is the state of record:
+        # read the pinned message back and confirm the carrier is really there.
+        pinned_now = None
+        for attempt in (0, 1):
+            try:
+                chat = _call_with_timeout(bot.get_chat, ADMIN)
+                pinned_now = getattr(chat, "pinned_message", None)
+            except Exception as e:
+                print("panel carrier check failed", mask_text(e, 120))
+                break
+            if getattr(pinned_now, "message_id", None) == msg.message_id:
+                break
+            time.sleep(0.4)
+        if getattr(pinned_now, "message_id", None) == msg.message_id:
+            got = carrier_decode(getattr(pinned_now, "text", "") or "")
+            if got is None:
+                log("panel carrier NOT preserved by telegram - falling back to a visible state line")
+                return _send_admin_panel_locked(text_prefix, visible_state=True)
+            log("panel carrier verified from telegram:", len(got.get("orders") or {}), "orders",
+                len(got.get("wa_sessions") or []), "sessions")
+        elif pinned_now is not None:
+            log("panel carrier check skipped: pin not surfaced yet", getattr(pinned_now, "message_id", None))
+    for mid in old_ids:
+        if mid == msg.message_id:
+            continue
+        try:
+            _call_with_timeout(bot.delete_message, ADMIN, mid)
+        except Exception as e:
+            print("old panel delete failed", mid, mask_text(e, 120))
+    state["panel_ids"] = [msg.message_id]
+    state["panel_msg_id"] = msg.message_id
+    save_panel_ids()
+    # One line per redraw, flushed: the panel is the state of record, so a
+    # redraw must be visible from outside the admin chat.
+    print("panel redrawn:", (text_prefix or "").split("\n")[0][:60], "msg", msg.message_id, flush=True)
+    return True
+
+
+def btn(txt, cb):
+    return types.InlineKeyboardButton(txt, callback_data=cb)
+
+
+PANEL_BUTTON = "📋 لوحة التحكم"
+PANEL_BUTTON_OLD = "📋 اللوحة"  # retired label: draws nothing, from anyone
+
+
+def admin_reply_keyboard():
+    """The panel button the partners can tap. Admin chat only, never a customer."""
+    try:
+        kb = types.ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
+    except TypeError:
+        kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.add(types.KeyboardButton(PANEL_BUTTON))
+    return kb
+
+
+def send_admin_keyboard():
+    try:
+        bot.send_message(ADMIN, "📋 زر اللوحة تحت في أي وقت", reply_markup=admin_reply_keyboard())
+        return True
+    except Exception as e:
+        print("admin keyboard failed", mask_text(e, 120))
+        return False
+
+
+def register_commands():
+    """Put /panel and /admin in Telegram's own command menu."""
+    try:
+        bot.set_my_commands([
+            types.BotCommand("panel", "لوحة التحكم"),
+            types.BotCommand("admin", "لوحة التحكم"),
+        ])
+        return True
+    except Exception as e:
+        print("setMyCommands failed", mask_text(e, 120))
+        return False
+
+def show_pkgs(cid):
+    m = types.InlineKeyboardMarkup()
+    m.row_width = 2
+    m.add(btn("🎮 30UC - 40ج", "pkg_30UC"), btn("🎮 60UC - 55ج", "pkg_60UC"))
+    m.add(btn("🔥 325UC - 280ج", "pkg_325UC"), btn("💎 660UC - 570ج", "pkg_660UC"))
+    m.add(btn("👑 1800UC - 1425ج", "pkg_1800UC"))
+    t = "مرحبًا بك في TAHAWY STORE\n\nهام: علمًا أن مواعيد العمل الرسمية من الساعة 9 صباحًا حتى الساعة 11 مساءً\n\nشحن سريع وآمن وبسعر مناسب لك\n\nاختر الباقة:"
+    try:
+        bot.send_photo(cid, PHOTO_URL, caption=t, reply_markup=m)
+    except:
+        bot.send_message(cid, t, reply_markup=m)
+
+def tg_ask_id_confirm(uid, chat_id, pid):
+    """The only way the Telegram flow moves past the id: a name to confirm.
+
+    Nothing that mentions payment may be sent before the tap.
+    """
+    pid = str(pid or "").strip().replace(" ", "")
+    data[uid]["pubg"] = pid
+    data[uid]["step"] = "confirm_id"
+    status, game_name = "unknown", None
+    if WA_NAME_LOOKUP:
+        try:
+            status, game_name = lookup_player_name(pid, "tg:" + str(chat_id))
+        except Exception as e:
+            print("tg lookup failed", mask_text(e, 120))
+    if status == "invalid":
+        data[uid]["pubg"] = None
+        data[uid]["step"] = "id"
+        bot.send_message(chat_id, "الـ ID ده مش موجود في ببجي ❌\nراجعه من البروفايل واكتبه تاني 👇")
+        return
+    m2 = types.InlineKeyboardMarkup()
+    m2.add(btn("✅ صح", "tgid_ok"), btn("❌ غلط", "tgid_no"))
+    if status == "valid" and game_name:
+        data[uid]["pending_name"] = game_name
+        bot.send_message(chat_id, "الاسم المسجل على الـ ID ده:\n\n" + game_name
+                         + "\n\nاسمك " + game_name + "؟", reply_markup=m2)
+    else:
+        bot.send_message(chat_id, "الـ ID اللي هتشحن عليه:\n\n" + " ".join(pid)
+                         + "\n\nراجعه كويس — لو فيه رقم غلط الشحن هيروح لحساب تاني.",
+                         reply_markup=m2)
+
+
+def show_payment_instructions(uid):
+    d = data[uid]
+    pkg = d["pkg"]
+    if d["method"] == "cash":
+        amt = str(CASH[pkg])
+        t = f"💸 حول {amt} جنيه\n💳 محفظة: {WALLET}\n\nابعت اسكرين التحويل والرقم اللي حولت منه 👇"
+        m2 = types.InlineKeyboardMarkup()
+        m2.add(btn("🏠 الرجوع للقائمة الرئيسية", "main"))
+        bot.send_message(uid, t, reply_markup=m2)
+    else:
+        amt = USDT[pkg]
+        t1 = f"💸 حول {amt} USDT\n🔶 Binance: {BINANCE}"
+        bot.send_message(uid, t1)
+        t2 = "امشي على الخطوات في الصورة دي 👇\n1- دوس Pay\n2- دوس إرسال\n3- اختار إرسال إلى مستخدم Binance\n4- اكتب الـ ID ده: 570980785\nمتحولش على عنوان ولا شبكة، بالـ ID بس\n\n📸 ابعت اسكرين التحويل 👇"
+        try:
+            bot.send_photo(uid, BINANCE_PHOTO_URL, caption=t2)
+        except:
+            bot.send_message(uid, t2)
+    d["step"] = "transfer"
+
+@bot.message_handler(commands=['start'])
+def start(m):
+    uid = m.from_user.id
+    if uid == ADMIN:
+        send_admin_panel("لوحة تحكم البوت")
+        return
+    if is_customer_blocked(uid):
+        send_closed_to_customer(m.chat.id)
+        return
+    if TG_ENGINE:
+        return tg_engine_update(m.chat.id, "text", "/start", m.from_user.first_name or "")
+    data[uid] = {}
+    data[uid]["name"] = m.from_user.first_name
+    data[uid]["user"] = m.from_user.username
+    show_pkgs(m.chat.id)
+
+@bot.message_handler(commands=['admin', 'panel'])
+def admin_cmd(m):
+    if m.from_user.id != ADMIN:
+        return
+    send_admin_panel("لوحة تحكم البوت")
+
+@bot.message_handler(commands=['order'])
+def order_cmd(m):
+    """Admin-only: what does the shop know about WA-0012?"""
+    if m.from_user.id != ADMIN:
+        return
+    parts = (m.text or "").split()
+    if len(parts) < 2:
+        bot.send_message(ADMIN, "اكتب رقم الطلب: /order WA-0012")
+        return
+    oid = parts[1].strip().upper()
+    with orders_lock:
+        rec = dict(orders.get(oid) or {})
+    if not rec:
+        bot.send_message(ADMIN, "مفيش طلب بالرقم " + oid + " في السجل (بنسجل آخر " + str(ORDERS_PERSIST_MAX) + " طلب).")
+        return
+    label = {"open": "مفتوح ⏳", "ok": "تم الشحن ✅", "no": "مرفوض ❌"}.get(rec.get("status"), "غير معروف")
+    bot.send_message(
+        ADMIN,
+        "🧾 " + oid + " — " + label + "\n"
+        "🎮 الباقة: " + PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-")) + "\n"
+        "💰 السعر: " + str(rec.get("amount") if rec.get("amount") is not None else "-") + " جنيه\n"
+        "🔢 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
+        "📱 العميل: " + str(rec.get("wa") or "-") + "\n"
+        "🕒 وقت الطلب: " + str(rec.get("ts") or "-"),
+    )
+
+
+@bot.message_handler(commands=['disk'])
+def disk_cmd(m):
+    if m.from_user.id != ADMIN:
+        return
+    size = get_my_size()
+    kb = size / 1024
+    mb = kb / 1024
+    bot.send_message(ADMIN, f"💾 مساحتك انت:\n\nحجم ملفات البوت بتاعك: {kb:.1f} KB\nيعني حوالي {mb:.2f} MB\n\n📦 عدد الطلبات المتسجلة دلوقتي: {len(state['admin_order_ids'])} / 100")
+    send_admin_panel("لوحة تحكم البوت")
+
+@bot.message_handler(commands=['reply'])
+def do_reply(m):
+    if m.from_user.id != ADMIN:
+        return
+    parts = m.text.split(" ", 2)
+    if len(parts) < 3:
+        return
+    try:
+        u = int(parts[1])
+        msg = parts[2]
+        if msg.startswith("_"): msg = msg[1:]
+        if msg.startswith(" "): msg = msg[1:]
+        bot.send_message(u, msg)
+        send_admin_panel("تم الرد ✅")
+    except:
+        send_admin_panel("الايدي غلط ❌")
+
+@bot.callback_query_handler(func=lambda c: True)
+def all_cb(c):
+    uid = c.from_user.id
+    d = c.data
+    cid = c.message.chat.id
+    bot.answer_callback_query(c.id)
+    if TG_ENGINE and uid != ADMIN and not d.startswith("adm_"):
+        return tg_engine_update(cid, "button", d, c.from_user.first_name or "")
+    if d.startswith("adm_"):
+        if uid != ADMIN:
+            return
+        if d == "adm_skip_prayer":
+            closed, reason, left, prayer = get_closure_status()
+            if closed and reason == "prayer" and prayer:
+                state["skipped"].add(f"{now_cairo().date()}_{prayer}")
+                send_admin_panel(f"تم تخطي التوقف للصلاة ({PRAYER_NAMES_AR.get(prayer, prayer)})")
+            else:
+                send_admin_panel("لا يوجد توقف صلاة حاليًا.")
+            return
+        if d == "adm_maintenance_20":
+            state["bot_enabled"] = True
+            state["maintenance_until"] = now_cairo() + timedelta(minutes=20)
+            send_admin_panel("تم تفعيل الصيانة لمدة 20 دقيقة.")
+            return
+        if d == "adm_maintenance_left":
+            closed, reason, left, prayer = get_closure_status()
+            if state["maintenance_until"] and now_cairo() < state["maintenance_until"]:
+                left2 = int((state["maintenance_until"] - now_cairo()).total_seconds())
+                send_admin_panel(f"🟡 الوضع الحالي: صيانة\n⏳ الوقت المتبقي للصيانة: {fmt_left(left2)}")
+            elif closed and reason == "prayer":
+                send_admin_panel(f"🔴 الوضع الحالي: متوقف مؤقتًا - توقف صلاة {PRAYER_NAMES_AR.get(prayer, '')}\n⏳ باقي من وقت التوقف: {fmt_left(left)}")
+            elif closed and reason == "night":
+                send_admin_panel(f"🔴 الوضع الحالي: متوقف مؤقتًا - خارج مواعيد العمل\n⏳ باقي على فتح المتجر: {fmt_left(left)}")
+            elif not state["bot_enabled"]:
+                send_admin_panel("🔴 الوضع الحالي: البوت متوقف نهائي")
+            elif not state["auto_mode"]:
+                send_admin_panel("🟣 الوضع الحالي: يدوي - البوت شغال 24 ساعة ومفيش أي عطل")
+            else:
+                send_admin_panel("🟢 الوضع الحالي: تلقائي - البوت شغال ومفيش أي عطل ✅")
+            return
+        if d == "adm_auto_on":
+            state["auto_mode"] = True
+            state["bot_enabled"] = True
+            state["maintenance_until"] = None
+            send_admin_panel("تم تفعيل الوضع الاوتوماتيكي 🟢")
+            return
+        if d == "adm_auto_off":
+            state["auto_mode"] = False
+            state["bot_enabled"] = True
+            state["maintenance_until"] = None
+            send_admin_panel("تم إيقاف الوضع الاوتوماتيكي 🟣 - يعمل 24 ساعة")
+            return
+        if d == "adm_bot_on":
+            state["bot_enabled"] = True
+            state["auto_mode"] = False
+            state["maintenance_until"] = None
+            send_admin_panel("تم تشغيل البوت يدوي 🟣 - يعمل 24 ساعة")
+            return
+        if d == "adm_bot_off":
+            state["bot_enabled"] = False
+            state["maintenance_until"] = None
+            send_admin_panel("تم إيقاف البوت نهائي 🔴")
+            return
+    if d.startswith("wa:"):
+        parts = d.split(":")
+        if len(parts) >= 3 and parts[1] == "take":
+            # Anyone working the shop can take an order; whoever takes it is
+            # named on the chat, and a second person is told who has it.
+            order_id = parts[2]
+            who = (getattr(c.from_user, "first_name", "") or "").strip() or "حد من الفريق"
+            if order_status(order_id) in ("ok", "no"):
+                try:
+                    bot.answer_callback_query(c.id, "الطلب ده اتقفل خلاص", show_alert=True)
+                except Exception:
+                    pass
+                return
+            cur = claim_of(order_id)
+            if cur and str(cur.get("uid")) != str(c.from_user.id):
+                try:
+                    bot.answer_callback_query(c.id, "الطلب ده مع " + str(cur.get("name")), show_alert=True)
+                    bot.send_message(ADMIN, "🙋 الطلب " + str(order_id) + " مع " + str(cur.get("name")) + " — مش متاح.")
+                except Exception:
+                    pass
+                return
+            claim_order(order_id, c.from_user.id, who)
+            clear_pending_order(order_id)
+            try:
+                bot.answer_callback_query(c.id, "تمام، الطلب معاك")
+                bot.send_message(ADMIN, "🙋 الطلب " + str(order_id) + " ماسكه: " + who)
+            except Exception:
+                pass
+            return
+        if len(parts) == 2 and parts[1] == "waiting":
+            if uid != ADMIN:
+                return
+            send_waiting_list()
+            return
+        if len(parts) == 3 and parts[1] == "refund":
+            if uid != ADMIN:
+                return
+            begin_refund(parts[2])
+            return
+        if uid != ADMIN:
+            # A partner may only act on an order he took himself.
+            cur = claim_of(parts[2]) if len(parts) >= 3 else None
+            if not cur or str(cur.get("uid")) != str(uid):
+                try:
+                    bot.answer_callback_query(c.id, "الطلب ده مش بتاعك — دوس استلمت الأول", show_alert=True)
+                except Exception:
+                    pass
+                return
+        if len(parts) >= 4:
+            action, order_id, wa_id = parts[1], parts[2], parts[3]
+            # A Telegram key contains a colon, so the button could not carry it.
+            wa_id = customer_key_for(order_id, wa_id)
+            log("wa callback", action, order_id, mask(wa_id))
+            if action == "seen":
+                clear_pending_order(order_id)
+                bot.send_message(ADMIN, f"👀 تمام — وقفت تنبيهات {order_id}. الطلب لسه مستني قرارك.")
+                try:
+                    bot.edit_message_reply_markup(ADMIN, c.message.message_id, reply_markup=None)
+                except Exception:
+                    pass
+                return
+            current = order_status(order_id)
+            if current in ("ok", "no"):
+                # Already settled: a second press, or a redelivered callback,
+                # must not congratulate the customer twice.
+                log("wa callback ignored, order already closed", order_id, current)
+                try:
+                    bot.edit_message_reply_markup(ADMIN, c.message.message_id, reply_markup=None)
+                except Exception:
+                    pass
+                return
+            if action == "ok":
+                # One confirmation per order: the record is settled atomically
+                # and only the call that settled it sends anything.
+                settled = mark_delivered(order_id)
+                clear_pending_order(order_id)
+                if settled:
+                    if is_tg(wa_id):
+                        send_buttons(wa_id, delivery_confirmation_text(order_id))
+                    else:
+                        # WhatsApp keeps the message it has always had.
+                        send_buttons(wa_id, CONFIRM_TEXT)
+                    bot.send_message(ADMIN, f"✅ تم الشحن — {order_id}")
+                    # Every order transition redraws the panel, so the pinned panel
+                    # never shows a state older than the last action.
+                    send_admin_panel(f"✅ تم تأكيد طلب واتساب — {order_id}")
+                    try:
+                        forget_card(order_id)
+                        repost_next_order(order_id)
+                    except Exception as e:
+                        print("queue repost failed", mask_text(e, 120))
+                elif order_status(order_id) is None:
+                    # An order older than the record (a restart trims it): there
+                    # are no facts to confirm, so nothing is invented.
+                    log("wa callback: no record for", order_id)
+                    bot.send_message(
+                        ADMIN,
+                        "⚠️ مفيش بيانات للطلب " + str(order_id)
+                        + " في السجل — العميل ماخدش تأكيد. ابعتهوله بإيدك.",
+                    )
+                else:
+                    log("wa callback ignored, order already settled", order_id)
+            elif action == "no":
+                set_order_status(order_id, "no")
+                clear_pending_order(order_id)
+                send_buttons(wa_id, REJECT_TEXT)
+                bot.send_message(ADMIN, f"❌ تم الرفض — {order_id}")
+                send_admin_panel(f"❌ تم رفض طلب واتساب — {order_id}")
+                try:
+                    forget_card(order_id)
+                    repost_next_order(order_id)
+                except Exception as e:
+                    print("queue repost failed", mask_text(e, 120))
+            try:
+                bot.edit_message_reply_markup(ADMIN, c.message.message_id, reply_markup=None)
+            except Exception as e:
+                print("wa callback edit failed", e)
+        return
+    if uid != ADMIN and is_customer_blocked(uid):
+        if d == "main":
+            send_closed_to_customer(cid)
+            return
+        send_closed_to_customer(cid)
+        return
+    if d == "main":
+        show_pkgs(cid)
+        return
+    if d.startswith("admin_solved_"):
+        if uid != ADMIN: return
+        u = int(d[13:])
+        if u in data: data[u]["step"] = "closed"
+        m2 = types.InlineKeyboardMarkup()
+        m2.add(btn("🔄 معاملة اخري", "again"))
+        m2.add(btn("🛟 للشكوى والدعم", "support"))
+        bot.send_message(u, "تم حل مشكلتك ✅ شكرا ليك 🙏", reply_markup=m2)
+        send_admin_panel("تم ارسال تم حل المشكلة للزبون ✅")
+        return
+    if d.startswith("admin_end_"):
+        if uid != ADMIN: return
+        u = int(d[10:])
+        if u in data: data[u]["step"] = "closed"
+        send_admin_panel("تم انهاء المحادثة بصمت 🔒")
+        return
+    if d.startswith("admin_reply_"):
+        if uid != ADMIN: return
+        u = int(d[12:])
+        data[ADMIN] = {}
+        data[ADMIN]["step"] = "admin_reply"
+        data[ADMIN]["reply_to"] = u
+        bot.send_message(ADMIN, "✍️ اكتب ردك للزبون")
+        return
+    if d == "more_support":
+        data[uid]["step"] = "support"
+        bot.send_message(cid, "🛟 اكتب الشكوى الجديدة 🛟")
+        return
+    if d.startswith("pkg_"):
+        pkg = d[4:]
+        data[uid] = {}
+        data[uid]["pkg"] = pkg
+        data[uid]["name"] = c.from_user.first_name
+        data[uid]["user"] = c.from_user.username
+        m = types.InlineKeyboardMarkup()
+        m.add(btn("💳 محفظة كاش", "pay_cash"))
+        m.add(btn("🔶 Binance", "pay_binance"))
+        t = "✅ اختارت " + pkg + " 🎮\n🔥 TAHAWY STORE 🔥\n👇 اختار طريقة الدفع 👇"
+        try: bot.send_photo(cid, PHOTO_URL, caption=t, reply_markup=m)
+        except: bot.send_message(cid, t, reply_markup=m)
+        return
+    if d == "pay_cash":
+        data[uid]["method"] = "cash"
+        bot.send_message(cid, "💳 محفظة كاش 💳\n🎮 30UC ب 40 جنيه\n🎮 60UC ب 55 جنيه\n🔥 325UC ب 280 جنيه\n💎 660UC ب 570 جنيه\n👑 1800UC ب 1425 جنيه\n")
+        m2 = types.InlineKeyboardMarkup()
+        m2.add(btn("🏠 الرجوع للقائمة الرئيسية", "main"))
+        try:
+            bot.send_photo(cid, ID_PHOTO_URL, caption="اكتب ID الخاص بيك", reply_markup=m2)
+        except:
+            bot.send_message(cid, "اكتب ID الخاص بيك", reply_markup=m2)
+        data[uid]["step"] = "id"
+        return
+    if d == "pay_binance":
+        data[uid]["method"] = "binance"
+        bot.send_message(cid, "🔶 Binance 🔶\n🎮 30UC = 0.70 USDT\n🎮 60UC = 1 USDT\n🔥 325UC = 5 USDT\n💎 660UC = 10.1 USDT\n👑 1800UC = 25.3 USDT\n")
+        m2 = types.InlineKeyboardMarkup()
+        m2.add(btn("🏠 الرجوع للقائمة الرئيسية", "main"))
+        try:
+            bot.send_photo(cid, ID_PHOTO_URL, caption="اكتب ID الخاص بيك", reply_markup=m2)
+        except:
+            bot.send_message(cid, "اكتب ID الخاص بيك", reply_markup=m2)
+        data[uid]["step"] = "id"
+        return
+    if d.startswith("confirm_"):
+        u = int(d[8:])
+        m2 = types.InlineKeyboardMarkup()
+        m2.add(btn("🔄 معاملة اخري", "again"))
+        m2.add(btn("🛟 للشكوى والدعم", "support"))
+        bot.send_message(u, "🎉🎊 مبروووك تم الشحن 🎉🎊\n🥳🥳🥳🥳🥳🥳\n🎮🎈🎆✨🔥💎👑\nشكرا لانتظارك 🙏❤️\nنتمنا تزورنا تاني 🥰\nلمتابعة الخصومات والعروض 🎁🎁", reply_markup=m2)
+        if u in data: del data[u]
+        send_admin_panel("✅ تم إتمام المعاملة بنجاح")
+        return
+    if d.startswith("reject_"):
+        u = int(d[7:])
+        m2 = types.InlineKeyboardMarkup()
+        m2.add(btn("🔄 معاملة اخري", "again"))
+        m2.add(btn("🛟 للشكوى والدعم", "support"))
+        bot.send_message(u, "❌ تم الرفض 😔 تواصل مع الدعم 🛟", reply_markup=m2)
+        if u in data: del data[u]
+        send_admin_panel("تم رفض المعاملة")
+        return
+    if d == "again":
+        show_pkgs(cid)
+        return
+    if d == "support":
+        data[uid] = {}
+        data[uid]["name"] = c.from_user.first_name
+        data[uid]["user"] = c.from_user.username
+        data[uid]["step"] = "support"
+        t = "🛟 اكتب شكوتك 🛟\n📱 او كلمنا واتساب: " + MYNUM
+        m2 = types.InlineKeyboardMarkup()
+        m2.add(btn("🏠 الرجوع للقائمة الرئيسية", "main"))
+        bot.send_message(cid, t, reply_markup=m2)
+        return
+    if d == "edit_number":
+        data[uid]["step"] = "sender"
+        bot.send_message(cid, "📱 اكتب الرقم الصح اللي حولت منو:")
+        return
+    if d == "done_number":
+        send_admin(uid)
+        return
+    if d == "tgid_ok":
+        if uid in data:
+            data[uid]["id_confirmed"] = True
+            show_payment_instructions(uid)
+        return
+    if d == "tgid_no":
+        if uid in data:
+            data[uid]["step"] = "id"
+            data[uid].pop("pending_name", None)
+            bot.send_message(cid, "ماشي، اكتب الـ ID تاني بالراحة 👇")
+        return
+
+@bot.message_handler(content_types=['text'])
+def txt_h(m):
+    uid = m.from_user.id
+    text_now = (m.text or "").strip()
+    if text_now in (PANEL_BUTTON, PANEL_BUTTON_OLD):
+        # A partner taps the current label; a customer who sends either label
+        # gets silence, and the retired label draws nothing even for the admin.
+        if uid == ADMIN and text_now == PANEL_BUTTON:
+            send_admin_panel("لوحة تحكم البوت")
+        return
+    if TG_ENGINE and uid != ADMIN:
+        return tg_engine_update(m.chat.id, "text", m.text or "", m.from_user.first_name or "")
+    if uid == ADMIN:
+        if uid in data and data[uid].get("step") == "admin_reply":
+            u2 = data[uid].get("reply_to")
+            bot.send_message(u2, "💬 رد الدعم: " + m.text)
+            data[uid] = {}
+            send_admin_panel("تم الرد ✅")
+            return
+        if m.reply_to_message:
+            orig = m.reply_to_message.text or ""
+            if "الايدي:" in orig:
+                try:
+                    part = orig.split("الايدي:")[1]
+                    u2 = int(part.split("\n")[0].strip())
+                    bot.send_message(u2, "💬 رد الدعم: " + m.text)
+                    send_admin_panel("تم الرد ✅")
+                    return
+                except: pass
+        return
+    if uid not in data:
+        if is_customer_blocked(uid):
+            send_closed_to_customer(m.chat.id)
+            return
+        return
+    if data[uid].get("step") in ["id", "profile", "transfer", "sender", "confirm_number", "wait"]:
+        pass
+    elif is_customer_blocked(uid):
+        send_closed_to_customer(m.chat.id)
+        return
+    if m.text.startswith("/"): return
+    st = data[uid].get("step")
+    if st == "closed":
+        m2 = types.InlineKeyboardMarkup()
+        m2.add(btn("🛟 لمزيد من الشكاوي", "more_support"))
+        m2.add(btn("🔄 معاملة اخري", "again"))
+        bot.send_message(m.chat.id, "اختر من القائمة 👇👇", reply_markup=m2)
+        return
+    if st == "id":
+        pid = (m.text or "").strip().replace(" ", "")
+        if not pid.isdigit() or not (6 <= len(pid) <= 15):
+            bot.send_message(m.chat.id, "الـ ID لازم يكون أرقام بس (من 6 لـ 15 رقم).\nاكتبه تاني 👇")
+            return
+        tg_ask_id_confirm(uid, m.chat.id, pid)
+        return
+    if st == "sender":
+        data[uid]["sender"] = m.text
+        data[uid]["step"] = "confirm_number"
+        m2 = types.InlineKeyboardMarkup()
+        m2.add(btn("✏️ تعديل الرقم", "edit_number"))
+        m2.add(btn("✅ تم", "done_number"))
+        bot.send_message(m.chat.id, f"📱 الرقم اللي كتبته: {m.text}\nلو صح دوس تم، لو غلط دوس تعديل 👇", reply_markup=m2)
+        return
+    if st == "transfer":
+        if data[uid].get("trans"):
+            data[uid]["sender"] = m.text
+            send_admin(uid)
+            return
+        data[uid]["sender"] = m.text
+        bot.send_message(m.chat.id, "تمام ✅\nدلوقتي ابعت اسكرين التحويل 👇")
+        return
+    if st == "support":
+        nm = data[uid].get("name", "-")
+        un = data[uid].get("user", "-")
+        t = "🛟 شكوى جديدة 🛟\n👤 الاسم: " + str(nm) + "\n🆔 اليوزر: @" + str(un) + "\n🔢 الايدي: " + str(uid) + "\n📱 رقمي: " + MYNUM + "\n💬 الشكوى: " + m.text
+        m2 = types.InlineKeyboardMarkup()
+        m2.add(btn("✍️ رد", "admin_reply_" + str(uid)))
+        m2.add(btn("✅ تم حل المشكلة", "admin_solved_" + str(uid)))
+        m2.add(btn("🔒 انهاء المحادثة", "admin_end_" + str(uid)))
+        bot.send_message(ADMIN, t, reply_markup=m2)
+        # مفيش رسالة /reply ولا اكتب ردك هنا - اللوحة هي اخر رسالة
+        m3 = types.InlineKeyboardMarkup()
+        m3.add(btn("🛟 لمزيد من الشكاوي", "more_support"))
+        m3.add(btn("🔄 معاملة اخري", "again"))
+        bot.send_message(m.chat.id, "✅ تم الاستلام ✅\nاختر من القائمة 👇👇", reply_markup=m3)
+        data[uid]["step"] = "closed"
+        # اللوحة اخر رسالة عند الادمن بعد الشكوى
+        send_admin_panel("لوحة تحكم البوت")
+        return
+
+@bot.message_handler(content_types=['photo'])
+def ph_h(m):
+    uid = m.from_user.id
+    if uid == ADMIN:
+        with refund_lock:
+            pending_refund = ADMIN in refund_wait
+        if pending_refund:
+            take_refund_photo(m.photo[-1].file_id)
+            return
+    if TG_ENGINE and uid != ADMIN:
+        return tg_engine_update(m.chat.id, "image", m.photo[-1].file_id,
+                                m.from_user.first_name or "", m.caption or "")
+    if uid not in data: return
+    st = data[uid].get("step")
+    d = data[uid]
+    if st == "id":
+        d["prof"] = m.photo[-1].file_id
+        cap = (m.caption or "").strip().replace(" ", "")
+        if cap.isdigit() and 6 <= len(cap) <= 15:
+            # The id came in the caption: same confirmation as a typed one.
+            tg_ask_id_confirm(uid, m.chat.id, cap)
+            return
+        # A picture is not an id. Ask for the id and stay put: nothing that
+        # mentions payment is sent until the name is confirmed.
+        bot.send_message(m.chat.id, "استلمت الصورة ✅ بس محتاج الـ ID مكتوب أرقام.\nاكتبه هنا 👇")
+        return
+    if st == "transfer":
+        d["trans"] = m.photo[-1].file_id
+        cap = (m.caption or "").strip()
+        if d["method"] == "binance":
+            send_admin(uid)
+            return
+        if cap:
+            d["sender"] = cap
+            send_admin(uid)
+            return
+        if d.get("sender"):
+            send_admin(uid)
+            return
+        d["step"] = "sender"
+        bot.send_message(m.chat.id, "تمام ✅ وصل الاسكرين\nدلوقتي اكتب الرقم اللي حولت منو 📱")
+        return
+
+def send_admin(uid):
+    d = data[uid]
+    un = d.get("user")
+    un_txt = "مفيش يوزر" if un is None or str(un) == "None" else "@" + str(un)
+    cap = "🆕 طلب جديد 🆕\n"
+    cap += "🎮 الباقة: " + d["pkg"] + "\n"
+    cap += "👤 الاسم: " + str(d.get("name", "-")) + "\n"
+    cap += "🆔 اليوزر: " + un_txt + "\n"
+    cap += "🔢 ID: " + str(d.get("pubg", "-")) + "\n"
+    if d.get("pending_name"):
+        cap += "🎮 الاسم في اللعبة: " + str(d["pending_name"]) + "\n"
+    cap += "💳 الدفع: " + d["method"] + "\n"
+    if d["method"] == "cash":
+        cap += "📱 الرقم اللي حول منو: " + str(d.get("sender", "-")) + "\n"
+    m = types.InlineKeyboardMarkup()
+    m.add(btn("✅ نعم تم الشحن", "confirm_" + str(uid)))
+    m.add(btn("❌ رفض", "reject_" + str(uid)))
+    if d.get("prof"):
+        try:
+            msg1 = bot.send_photo(ADMIN, d["prof"], caption="📸 بروفايل / ID")
+            state["admin_order_ids"].append(msg1.message_id)
+        except: pass
+    try:
+        msg2 = bot.send_photo(ADMIN, d["trans"], caption=cap, reply_markup=m)
+        state["admin_order_ids"].append(msg2.message_id)
+    except:
+        try:
+            msg2 = bot.send_message(ADMIN, cap, reply_markup=m)
+            state["admin_order_ids"].append(msg2.message_id)
+        except: pass
+    save_order_ids()
+    cleanup_old_orders()
+    m2 = types.InlineKeyboardMarkup()
+    m2.add(btn("🔄 معاملة اخري", "again"))
+    m2.add(btn("🛟 للشكوى والدعم", "support"))
+    bot.send_message(uid, "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍", reply_markup=m2)
+    bot.send_message(uid, "⏱️ الوقت المقدر من 1 الي 10 دقائق كحد اقصي ⏰")
+    d["step"] = "wait"
+    send_admin_panel("لوحة تحكم البوت")
+
+def run_bot():
+    register_commands()
+    while True:
+        try:
+            bot.infinity_polling()
+        except Exception as e:
+            print("retry", e)
+            time.sleep(5)
+
+
+# ============================================================ WhatsApp channel
+# Everything below is the WhatsApp Cloud API bot, merged into the same process
+# so one panel, one maintenance state and one admin chat drive both channels.
+
+import hmac
+import hashlib
+import uuid
+import requests
+import subprocess
+
+try:
+    import receipt_ocr
+except Exception as _ocr_err:  # noqa: BLE001 - the native runtime has no tesseract
+    receipt_ocr = None
+    print("receipt_ocr unavailable:", repr(_ocr_err)[:120], flush=True)
+WA_TOKEN = os.environ.get("WHATSAPP_TOKEN", "").strip()
+WA_PHONE_ID = os.environ.get("PHONE_NUMBER_ID", "").strip()
+WA_VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "tahawy-verify-2026").strip()
+WA_APP_SECRET = os.environ.get("APP_SECRET", "").strip()
+WA_WALLET = os.environ.get("WALLET_NUMBER", "01210111960").strip()
+
+GRAPH = "https://graph.facebook.com/v21.0"
+STORE = "TAHAWY STORE"
+
+WA_CASH = [
+    ("30UC", 40),
+    ("60UC", 55),
+    ("325UC", 280),
+    ("660UC", 570),
+    ("1800UC", 1425),
+]
+
+# Pass and premium products. Same order flow as UC - player id only, no
+# password - and cash only: no Binance price exists for them, so Binance is
+# never offered on them. Telegram sells them; WhatsApp still sells UC only.
+PASS_PRODUCTS = [
+    ("RP50", "رويال باس LV1-50", 300),
+    ("RP100", "رويال باس LV1-100", 620),
+    ("ELITE", "إيليت بلس (Elite Pass Plus)", 1500),
+    ("PRIME", "بريميوم / PRIME", 55),
+]
+
+# What the customer reads for each product key, and what it costs.
+PRODUCT_LABEL = {k: k for k, _ in WA_CASH}
+PRODUCT_LABEL.update({k: l for k, l, _ in PASS_PRODUCTS})
+PRICE = dict(WA_CASH)
+PRICE.update({k: p for k, _, p in PASS_PRODUCTS})
+
+# (key, label, price) in the order the customer sees them.
+UC_ITEMS = [(k, PRODUCT_LABEL[k], p) for k, p in WA_CASH]
+TG_ITEMS = UC_ITEMS + [(k, l, p) for k, l, p in PASS_PRODUCTS]
+
+# The Telegram menu is two levels: three categories, then their packages.
+# WhatsApp still gets the flat list of UC packages it has always had.
+CATEGORIES = [
+    ("uc", "\U0001F3AE \u0634\u062f\u0627\u062a UC"),
+    ("rp", "\U0001F39F\uFE0F \u0631\u0648\u064a\u0627\u0644 \u0628\u0627\u0633 RP"),
+    ("prem", "\U0001F4A0 \u0628\u0631\u064a\u0645\u064a\u0648\u0645"),
+]
+CATEGORY_ITEMS = {
+    "uc": [k for k, _ in WA_CASH],
+    "rp": ["RP50", "RP100", "ELITE"],
+    "prem": ["PRIME"],
+}
+CATEGORY_TITLE = dict(CATEGORIES)
+BACK_LABEL = "\U0001F3E0 \u0627\u0644\u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629"
+
+ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+wa_state = {}
+wa_state_lock = threading.Lock()
+seen = []
+# Ids recovered from the panel, kept as their last ten characters.
+seen_tails = set()
+seen_lock = threading.Lock()
+ORDER_START = 1001
+# False only when the panel could not be read at boot: then anything numeric
+# could repeat a number already printed, so the ids change shape instead.
+COUNTER_TRUSTED = True
+_counter_warned = {"done": False}
+counter = {"n": 0}
+counter_lock = threading.Lock()
+if "_PENDING_COUNTER" in globals():
+    counter["n"] = int(globals().pop("_PENDING_COUNTER"))
+wa_orders = {}
+
+
+# ---- the only alert rule: one nudge a minute, for the first half hour ---
+# An order that is still undecided gets one line a minute, from the first
+# minute to the thirtieth, then silence. One line, never the whole card, and
+# the moment he decides. Nothing is sent outside opening hours.
+NUDGE_AT_MINUTES = tuple(range(1, 31))
+
+pending_orders = {}
+pending_lock = threading.Lock()
+
+
+# ---- the queue of orders still waiting for a decision ---------------------
+# The cards stack in the admin chat, so the one whose turn it is gets re-posted
+# at the bottom whenever he settles another one. The card text is kept so the
+# re-post is the same card, not a summary of it.
+wa_cards = {}
+wa_cards_lock = threading.Lock()
+# Who took each order. Kept on the order record too, so a restart does not hand
+# a claimed order to a second person.
+claims = {}
+claims_lock = threading.Lock()
+
+
+def claim_of(order_id):
+    with claims_lock:
+        c = claims.get(str(order_id))
+        if c:
+            return dict(c)
+    with orders_lock:
+        rec = orders.get(order_id) or {}
+    if rec.get("who"):
+        return {"uid": rec.get("who_id"), "name": rec.get("who"), "ts": 0}
+    return None
+
+
+def claim_order(order_id, uid, name):
+    """True when the order is now his. False when someone else has it."""
+    with claims_lock:
+        cur = claims.get(str(order_id))
+        if cur and str(cur.get("uid")) != str(uid):
+            return False
+        claims[str(order_id)] = {"uid": uid, "name": name, "ts": time.time()}
+    with orders_lock:
+        rec = orders.setdefault(order_id, {})
+        rec["who"] = name
+        rec["who_id"] = str(uid)
+    return True
+WA_CARDS_MAX = 8
+# The message id of each order's card in the admin chat. The one-line nudges are
+# sent as replies to it, so tapping a nudge jumps straight back to the order it
+# is about instead of leaving him to scroll the chat.
+card_msgs = {}
+card_msgs_lock = threading.Lock()
+CARD_MSGS_MAX = 40
+
+
+def remember_card_msg(order_id, mid):
+    try:
+        mid = int(mid)
+    except (TypeError, ValueError):
+        return
+    with card_msgs_lock:
+        card_msgs[str(order_id)] = mid
+        while len(card_msgs) > CARD_MSGS_MAX:
+            card_msgs.pop(next(iter(card_msgs)), None)
+
+
+def card_msg_of(order_id):
+    with card_msgs_lock:
+        return card_msgs.get(str(order_id))
+
+# What the last nudges did. A nudge that could not be a reply is written here
+# and to the service log, so it is never a silent failure again.
+nudge_log = []
+nudge_log_lock = threading.Lock()
+
+
+def note_nudge(order_id, outcome, mid=None, err=""):
+    entry = {"t": time.strftime("%H:%M:%S"), "order": str(order_id),
+             "outcome": outcome, "mid": mid, "err": str(err)[:160]}
+    with nudge_log_lock:
+        nudge_log.append(entry)
+        while len(nudge_log) > 60:
+            nudge_log.pop(0)
+    try:
+        rlog("nudge", str(order_id), outcome, mid if mid else "-", str(err)[:120])
+    except Exception:
+        print("nudge", order_id, outcome, mid, str(err)[:120], flush=True)
+
+
+def post_order_card(order_id):
+    """Post the order's card again, so a nudge has something to reply to.
+
+    After a restart the card id is normally carried on the panel, but an order
+    that predates that (or a card deleted by the chat cleanup) leaves the nudge
+    with nothing to point at. Re-posting the card costs one message and gives
+    the nudge a target he can tap.
+    """
+    with wa_cards_lock:
+        card = dict(wa_cards.get(str(order_id)) or {})
+    if not card.get("text"):
+        with orders_lock:
+            rec = dict(orders.get(order_id) or {})
+        if not rec:
+            return False
+        channel = "تيليجرام" if is_tg(str(rec.get("key") or "")) else "واتساب"
+        card = {"text": ("\U0001f195 طلب جديد (" + channel + ")\n"
+                         "\U0001f194 رقم الطلب: " + str(order_id) + "\n"
+                         "\U0001f3ae الباقة: " + str(rec.get("pkg") or "-") + "\n"
+                         "\U0001f4b0 السعر: " + str(rec.get("amount") or "-") + " جنيه\n"
+                         "\U0001f522 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
+                         "\U0001f4f1 الرقم اللي حوّل منه: " + str(rec.get("wa") or "-")),
+                "proof": None, "ptype": "image/jpeg",
+                "wa_id": str(rec.get("key") or "")}
+    notify_admin(card["text"], card.get("proof"), card.get("ptype") or "image/jpeg",
+                 order_id=order_id, wa_id=card.get("wa_id"), register=False)
+    return bool(card_msg_of(order_id))
+
+
+def remember_card(order_id, text, proof=None, ptype="image/jpeg", wa_id=None):
+    with wa_cards_lock:
+        wa_cards[str(order_id)] = {"text": text, "proof": proof, "ptype": ptype,
+                                   "wa_id": wa_id, "ts": time.time()}
+        while len(wa_cards) > WA_CARDS_MAX:
+            oldest = min(wa_cards, key=lambda k: wa_cards[k].get("ts") or 0)
+            wa_cards.pop(oldest, None)
+
+
+def forget_card(order_id):
+    with wa_cards_lock:
+        wa_cards.pop(str(order_id), None)
+
+
+# ---- refunds and the waiting list ----------------------------------------
+# Two things on the card need a state of their own: a refund the admin started
+# (the screenshot he is about to send) and the list of orders still waiting.
+refund_wait = {}
+refund_lock = threading.Lock()
+
+
+def begin_refund(order_id):
+    """Remember which order the next screenshot from the admin belongs to."""
+    with orders_lock:
+        rec = dict(orders.get(order_id) or {})
+    info = wa_orders.get(order_id) or {}
+    wa_id = info.get("wa_id") or rec.get("wa_id")
+    if not wa_id:
+        bot.send_message(ADMIN, "⚠️ مش لاقي قناة العميل للطلب " + str(order_id) + " — ابعتهوله بإيدك.")
+        return False
+    with refund_lock:
+        refund_wait[ADMIN] = {"order_id": str(order_id), "wa_id": wa_id, "ts": time.time()}
+    bot.send_message(
+        ADMIN,
+        "💸 استرداد الطلب " + str(order_id) + "\n"
+        "ابعت صورة التحويل هنا دلوقتي، وهتوصل للعميل على نفس القناة اللي جاله منها الطلب.",
+    )
+    return True
+
+
+def take_refund_photo(file_id):
+    """Deliver the screenshot to the customer and clear the waiting state."""
+    with refund_lock:
+        job = refund_wait.pop(ADMIN, None)
+    if not job:
+        return None
+    wa_id = job.get("wa_id")
+    line = "✅ تم استرداد المبلغ وبعتناهولك. صورة التحويل تحت 👇"
+    ok = send_refund_proof(wa_id, file_id, line) if wa_id else False
+    if ok:
+        bot.send_message(ADMIN, "✅ صورة الاسترداد وصلت للعميل — الطلب " + str(job.get("order_id")))
+    else:
+        bot.send_message(ADMIN, "⚠️ الصورة مش راضية توصل للعميل — ابعتهاله بإيدك.")
+    return job
+
+
+def waiting_text():
+    """Who is waiting, oldest first, his turn on top - the same on both channels."""
+    q = pending_queue()
+    if not q:
+        return "مفيش طلبات في الانتظار ✅"
+    out = ["📋 الطلبات اللي في الانتظار (" + str(len(q)) + ") — الأقدم الأول:"]
+    for i, oid in enumerate(q, 1):
+        with orders_lock:
+            rec = dict(orders.get(oid) or {})
+        info = wa_orders.get(oid) or {}
+        pkg = info.get("pkg") or rec.get("pkg") or "-"
+        with pending_lock:
+            p = dict(pending_orders.get(oid) or {})
+        waited = ""
+        if p.get("since"):
+            waited = " — مستني " + order_wait_text(time.time() - p["since"])
+        turn = "  👈 اللي عليه الدور" if i == 1 else ""
+        out.append(str(i) + ". " + str(oid) + " — " + str(pkg) + waited + turn)
+    return "\n".join(out)[:4096]
+
+
+def send_waiting_list():
+    """The waiting count as a button: who is waiting, oldest first, his turn on top."""
+    bot.send_message(ADMIN, waiting_text())
+
+
+# His own WhatsApp number is the shop, not a customer. Two words there give him
+# the numbers the Telegram panel already shows, in the chat he has open.
+# More than one owner number is allowed: he writes from whichever phone is in
+# his hand, and a comma in WA_OWNER_NUMBER keeps the others working.
+OWNER_WA = tuple(
+    n for n in (re.sub(r"\D", "", part) for part in
+                (os.environ.get("WA_OWNER_NUMBER") or "201204030139,201210111960").split(","))
+    if n
+)
+OWNER_ORDERS_WORDS = ("الطلبات", "طلبات", "الاوردرات", "أوردرات", "الحالة", "حالة")
+OWNER_WAIT_WORDS = ("الانتظار", "انتظار", "قائمة الانتظار", "المستني")
+TELEGRAM_BOT_LINK = "https://t.me/tahawy_store_bot"
+
+
+def orders_summary_text():
+    """The orders count and the last few, for the admin reading on WhatsApp."""
+    with orders_lock:
+        recs = {k: dict(v) for k, v in orders.items()}
+    q = pending_queue()
+    shipped = [k for k, v in recs.items() if v.get("status") == "ok"]
+    rejected = [k for k, v in recs.items() if v.get("status") == "no"]
+    lines = [
+        "📊 حالة الطلبات",
+        "📋 في الانتظار: " + str(len(q)),
+        "✅ اتشحن: " + str(len(shipped)),
+        "❌ اترفض: " + str(len(rejected)),
+        "🗂️ الطلبات المعروفة دلوقتي: " + str(len(recs)),
+    ]
+    tail = list(recs)[-6:]
+    if tail:
+        lines.append("")
+        lines.append("آخر الطلبات:")
+        for k in reversed(tail):
+            r = recs[k]
+            st = {"ok": "اتشحن ✅", "no": "اترفض ❌"}.get(r.get("status"), "في الانتظار ⏳")
+            lines.append(str(k) + " — " + str(r.get("pkg") or "-") + " — "
+                         + str(r.get("amount") or "-") + " جنيه — " + st)
+    lines += [
+        "",
+        "اكتب «الانتظار» تشوف قائمة الانتظار بالتفصيل.",
+        "اللوحة الكاملة والأزرار على تيليجرام: " + TELEGRAM_BOT_LINK,
+    ]
+    return "\n".join(lines)
+
+
+def owner_wa_command(wa_id, text):
+    """Only his own number, and only these two words: the customer flow is untouched."""
+    if not OWNER_WA or is_tg(wa_id):
+        return False
+    if re.sub(r"\D", "", str(wa_id)) not in OWNER_WA:
+        return False
+    word = (text or "").strip()
+    if word in OWNER_WAIT_WORDS:
+        send_text(wa_id, waiting_text())
+        return True
+    if word in OWNER_ORDERS_WORDS:
+        send_text(wa_id, orders_summary_text())
+        return True
+    return False
+
+
+def queue_wait_button(markup):
+    """The waiting count rides on the card as a button, not as a line of text."""
+    try:
+        q = pending_queue()
+    except Exception:
+        q = []
+    if len(q) > 1 and markup is not None:
+        markup.add(types.InlineKeyboardButton("📋 في الانتظار: " + str(len(q)),
+                                              callback_data="wa:waiting"))
+    return markup
+
+
+def pending_queue():
+    """Order ids still waiting for a decision, oldest first."""
+    try:
+        with orders_lock:
+            ids = [k for k in orders if orders[k].get("status") not in ("ok", "no")]
+    except Exception:
+        return []
+    return ids
+
+
+def queue_line():
+    q = pending_queue()
+    return ("\n📋 في الانتظار: " + str(len(q))) if len(q) > 1 else ""
+
+
+def repost_next_order(acted_id):
+    """Put the order whose turn it is back at the bottom of the chat.
+
+    Never the one he just acted on, and only when something is really waiting.
+    """
+    q = pending_queue()
+    if not q:
+        return False
+    nxt = q[0]
+    if str(nxt) == str(acted_id):
+        return False
+    with wa_cards_lock:
+        card = dict(wa_cards.get(str(nxt)) or {})
+    if not card:
+        # After a restart the full card is gone: rebuild the essentials from the
+        # order record rather than skipping the turn.
+        with orders_lock:
+            rec = dict(orders.get(nxt) or {})
+        if not rec:
+            return False
+        card = {"text": ("\U0001f195 طلب جديد (واتساب)\n"
+                         "\U0001f194 رقم الطلب: " + str(nxt) + "\n"
+                         "\U0001f3ae الباقة: " + str(rec.get("pkg") or "-") + "\n"
+                         "\U0001f4b0 السعر: " + str(rec.get("amount") or "-") + " جنيه\n"
+                         "\U0001f522 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
+                         "\U0001f4f1 الرقم اللي حوّل منه: " + str(rec.get("wa") or "-")),
+                "proof": None, "ptype": "image/jpeg", "wa_id": rec.get("wa_id")}
+    body = card["text"]
+    for line in body.split("\n"):
+        if line.startswith("\U0001f4cb في الانتظار"):
+            body = body.replace("\n" + line, "")
+    body = "\U0001f501 اللي عليه الدور دلوقتي: " + str(nxt) + "\n\n" + body
+    notify_admin(body, card.get("proof"), card.get("ptype") or "image/jpeg",
+                 order_id=nxt, wa_id=card.get("wa_id"), register=False)
+    return True
+
+
+def register_pending_order(order_id, wa_id):
+    with pending_lock:
+        now = time.time()
+        pending_orders[order_id] = {"wa_id": wa_id, "since": now, "last": now,
+                                    "sent": 0, "done": False}
+
+
+def clear_pending_order(order_id):
+    with pending_lock:
+        pending_orders.pop(order_id, None)
+
+
+def resume_pending_orders(now=None):
+    """Put the orders that were open at boot back on the nudge list.
+
+    The nudge list lives in memory only, so a deploy used to silence the alerts
+    on every order that was already waiting - the one failure that costs a
+    customer. How many nudges an order has had is derived from the order's own
+    clock (paid_at), so a restart resumes the countdown where it stopped instead
+    of firing the whole series at once. An order past the last nudge mark is left
+    alone: the shop has already been told thirty times.
+    """
+    now = time.time() if now is None else now
+    with orders_lock:
+        snapshot = {k: dict(v) for k, v in orders.items()
+                    if v.get("status") not in ("ok", "no")}
+    # An order with no creation time (an old record recovered from the panel)
+    # gets one now, and it is written down: without that, every deploy restarted
+    # its nudge count from zero and it never reached the end of the series.
+    filled = 0
+    with orders_lock:
+        for oid, rec in snapshot.items():
+            if int(rec.get("paid_at") or 0) <= 0:
+                orders[oid]["paid_at"] = int(now)
+                snapshot[oid]["paid_at"] = int(now)
+                filled += 1
+    if filled:
+        rlog("orders given a creation time at boot:", filled)
+        try:
+            save_state_now()
+        except Exception as e:
+            rlog("saving the recovered creation times failed:", repr(e)[:160])
+    resumed = 0
+    for order_id, rec in snapshot.items():
+        with pending_lock:
+            if order_id in pending_orders:
+                continue
+        paid_at = int(rec.get("paid_at") or 0)
+        # No clock on the record: start the countdown now rather than guess, so
+        # a restored order can never fire a burst.
+        since = paid_at if paid_at > 0 else int(now)
+        if since > now:
+            since = int(now)
+        waited = now - since
+        passed = 0
+        for minutes in NUDGE_AT_MINUTES:
+            if waited >= minutes * 60:
+                passed += 1
+            else:
+                break
+        if passed >= len(NUDGE_AT_MINUTES):
+            continue
+        with pending_lock:
+            pending_orders[order_id] = {"wa_id": str(rec.get("key") or ""),
+                                        "since": since, "last": now,
+                                        "sent": passed, "done": False}
+        resumed += 1
+    rlog("pending nudges resumed:", resumed, "of", len(snapshot), "open order(s)")
+    return resumed
+
+
+def order_wait_text(sec):
+    sec = max(0, int(sec))
+    m = sec // 60
+    if m < 1:
+        return "أقل من دقيقة"
+    if m == 1:
+        return "دقيقة"
+    if m < 60:
+        return f"{m} دقيقة"
+    return f"{m // 60} ساعة و {m % 60} دقيقة"
+
+
+REFUND_PENDING_TEXT = ("طلبك لسه معلق عندنا، وجاري استرداد أموالك. "
+                       "ابعتلنا رقم المحفظة اللي تحب نبعتلك المبلغ عليه.")
+
+
+def nudge_text(order_id, pkg, minutes, last=False):
+    body = ("⏰ الطلب " + str(order_id) + " مستني قرارك من " + str(minutes)
+            + (" دقايق" if minutes < 11 else " دقيقة") + " — 🎮 " + str(pkg))
+    if last:
+        body += " (آخر تنبيه)"
+    return body
+
+
+def send_queue_nudge(order_id, rec, minutes):
+    info = wa_orders.get(order_id) or {}
+    with orders_lock:
+        stored = dict(orders.get(order_id) or {})
+    pkg = info.get("pkg") or stored.get("pkg") or "-"
+    last = minutes >= NUDGE_AT_MINUTES[-1]
+    text = nudge_text(order_id, pkg, minutes, last)
+    # A reply to the order's own card: tapping the nudge jumps back to that
+    # message. If the card id is unknown (an order restored from an older
+    # panel, or a card deleted by the chat cleanup) the card is posted again
+    # first, so the nudge still has something to point at. Every outcome is
+    # logged: a nudge that could not carry the link must never be silent.
+    sent = False
+    mid = card_msg_of(order_id)
+    if not mid:
+        try:
+            if post_order_card(order_id):
+                mid = card_msg_of(order_id)
+                note_nudge(order_id, "card reposted", mid)
+                # The new card id has to reach the panel now, or the next
+                # restart would repost the card a second time.
+                try:
+                    save_state_now()
+                except Exception as e:
+                    note_nudge(order_id, "card id not saved", mid, repr(e))
+            else:
+                note_nudge(order_id, "no card to reply to", None)
+        except Exception as e:
+            note_nudge(order_id, "repost failed", None, repr(e))
+    if mid:
+        try:
+            res = bot.send_message(ADMIN, text, reply_to_message_id=mid,
+                                   allow_sending_without_reply=True)
+            sent = True
+            # Telegram answers with reply_to_message only when the quote was
+            # really attached; without it the message went out plain.
+            quoted = getattr(res, "reply_to_message", None) is not None
+            note_nudge(order_id, "reply" if quoted else "reply NOT attached", mid)
+        except Exception as e:
+            note_nudge(order_id, "reply failed", mid, repr(e))
+    if not sent:
+        try:
+            bot.send_message(ADMIN, text)
+            note_nudge(order_id, "plain", None)
+        except Exception as e:
+            note_nudge(order_id, "send failed", None, repr(e))
+    if last and not rec.get("refund_sent"):
+        # The last nudge is the moment the shop admits it cannot deliver: the
+        # customer is told once that the money is going back, and the order
+        # stays open for the wallet number he sends.
+        rec["refund_sent"] = True
+        wa_id = rec.get("wa_id")
+        if wa_id:
+            try:
+                send_text(wa_id, REFUND_PENDING_TEXT)
+            except Exception as e:
+                print("refund msg failed", mask_text(e, 120))
+
+
+def tick_reminders(now=None):
+    """One pass: at most three one-line nudges per undecided order, then silence.
+
+    The count of nudges already sent is kept on the order, so a tick that lands
+    twice, or a restart, cannot repeat one.
+    """
+    now = time.time() if now is None else now
+    with pending_lock:
+        items = list(pending_orders.items())
+    try:
+        closed = get_closure_status()[0]
+    except Exception:
+        closed = False
+    for order_id, rec in items:
+        if order_status(order_id) in ("ok", "no"):
+            clear_pending_order(order_id)
+            continue
+        waited = now - rec["since"]
+        sent = int(rec.get("sent") or 0)
+        if sent >= len(NUDGE_AT_MINUTES):
+            continue
+        due = NUDGE_AT_MINUTES[sent] * 60
+        if waited < due:
+            continue
+        if closed:
+            # Outside opening hours nothing is sent, and nothing is counted, so
+            # the first nudge still arrives when the shop opens.
+            continue
+        send_queue_nudge(order_id, rec, NUDGE_AT_MINUTES[sent])
+        with pending_lock:
+            r = pending_orders.get(order_id)
+            if r is not None:
+                r["sent"] = sent + 1
+                r["last"] = now
+                if r["sent"] >= len(NUDGE_AT_MINUTES):
+                    r["done"] = True
+
+
+# ---- quiet alert ----------------------------------------------------------
+# If the shop is open, the bot is taking orders automatically, and nothing has
+# come in for three hours, that is worth one message. It fires once per quiet
+# stretch, never at night, never in manual mode, and any order or inbound
+# message resets it.
+QUIET_ALERT_AFTER = 3 * 3600
+quiet_state = {"last_activity": time.time(), "alerted": False}
+quiet_lock = threading.Lock()
+
+
+def note_activity():
+    """Any order or any inbound customer message counts as the shop working."""
+    with quiet_lock:
+        quiet_state["last_activity"] = time.time()
+        quiet_state["alerted"] = False
+
+
+def quiet_alert_text(hours):
+    return ("⏰ مفيش أوردر جديد من " + str(hours) + " ساعات\n"
+            "المتجر فاتح والبوت شغال، يعني ده مش وقت مقفول.\n"
+            "يبقى محتاج تتأكد إن رسايل الواتساب واصلة.")
+
+
+def should_quiet_alert(now=None):
+    """(should_send, hours) for the current moment."""
+    now = time.time() if now is None else now
+    if not state.get("bot_enabled") or not state.get("auto_mode"):
+        return False, 0
+    closed, reason, left, prayer = get_closure_status()
+    if closed:
+        return False, 0
+    with quiet_lock:
+        idle = now - quiet_state["last_activity"]
+        already = quiet_state["alerted"]
+    if idle < QUIET_ALERT_AFTER or already:
+        return False, 0
+    return True, int(idle // 3600)
+
+
+def quiet_alert_tick(now=None):
+    should, hours = should_quiet_alert(now)
+    if not should:
+        return False
+    with quiet_lock:
+        quiet_state["alerted"] = True
+    try:
+        bot.send_message(ADMIN, quiet_alert_text(hours))
+        log("quiet alert sent:", hours, "hours idle")
+    except Exception as e:
+        print("quiet alert send failed", mask_text(e))
+        with quiet_lock:
+            quiet_state["alerted"] = False
+        return False
+    return True
+
+
+def quiet_alert_loop():
+    tick = threading.Event()
+    while True:
+        tick.wait(300)
+        try:
+            quiet_alert_tick()
+        except Exception as e:
+            print("quiet alert loop error", mask_text(e))
+
+
+def reminder_loop():
+    # threading.Event().wait rather than time.sleep: a test that stubs sleep
+    # must not turn this into a busy loop.
+    tick = threading.Event()
+    while True:
+        tick.wait(10)
+        try:
+            tick_reminders()
+        except Exception as e:
+            print("reminder loop error", mask_text(e))
+wa_orders_lock = threading.Lock()
+
+SUPPORT_LINK = "https://wa.me/201210111960"
+
+CONFIRM_TEXT = (
+    "🎉🎊 مبروووك تم الشحن 🎉🎊\n"
+    "🎮 نتمنى لك وقت ممتع في اللعبة\n"
+    "شكرا لانتظارك 🙏❤️ نتمنا تزورنا تاني 🥰\n\n"
+    "للدعم المباشر: " + SUPPORT_LINK
+)
+REJECT_TEXT = (
+    "❌ للأسف مقدرناش نأكد تحويلك.\n\n"
+    "راجع بيانات التحويل وابعتلنا تاني، أو كلّمنا على الدعم وهنساعدك 🙏\n\n"
+    "للدعم المباشر: " + SUPPORT_LINK
+)
+
+# ---- the delivery confirmation -------------------------------------------
+# One short message when the order is marked delivered: the number he can
+# quote, the package, the id it went to, and the time. No internals, no
+# supplier, nothing about how the shop works.
+
+def clock_ar(dt=None):
+    """A time the way he writes it: 4:55 م."""
+    dt = dt or now_cairo()
+    hour = dt.hour % 12 or 12
+    return str(hour) + ":" + str(dt.minute).zfill(2) + (" ص" if dt.hour < 12 else " م")
+
+
+def delivery_confirmation_text(order_id):
+    with orders_lock:
+        rec = dict(orders.get(order_id) or {})
+    pkg = str(rec.get("pkg") or "-")
+    pid = str(rec.get("pubg") or "-")
+    return (
+        "✅ تم شحن طلبك\n"
+        "🆔 الطلب: " + str(order_id) + "\n"
+        "🎮 الباقة: " + PRODUCT_LABEL.get(pkg, pkg) + "\n"
+        "🔢 ID اللاعب: " + pid + "\n"
+        "🕒 وقت التسليم: " + clock_ar() + "\n\n"
+        "لو ناقصك أي حاجة ابعتلنا هنا."
+    )
+
+
+def customer_key_for(order_id, fallback=""):
+    """The key a message to this order's customer needs.
+
+    A Telegram key carries a colon ("tg:12345") and the button data is split on
+    colons, so the button cannot carry it: the order record is the authority and
+    the button is only the fallback for a card posted before the record existed.
+    """
+    with orders_lock:
+        rec = orders.get(order_id) or {}
+    return str(rec.get("key") or fallback or "")
+
+
+def mark_delivered(order_id):
+    """Settle an order as delivered, once. True only for the call that wins.
+
+    The status is the guard that survives a restart and the timestamp is the
+    second one, so a double press, a redelivered callback or two workers
+    landing on the same order can only ever send one confirmation.
+    An order the record does not know is never settled from a button.
+    """
+    with orders_lock:
+        rec = orders.get(order_id)
+        if not rec:
+            return False
+        if rec.get("status") in ("ok", "no") or rec.get("delivered_at"):
+            return False
+        rec["status"] = "ok"
+        rec["delivered_at"] = int(time.time())
+        return True
+
+
+# ---- the late-delivery guarantee ------------------------------------------
+# The mechanism, not the promise: minutes counted from the moment the customer's
+# transfer was confirmed, only while the shop is open, and a customer line when
+# the threshold is passed. The compensation amount stays at zero until Samah
+# picks one - that money is his, not ours.
+def _env_flag(name, default="1"):
+    return os.environ.get(name, default).strip().lower() not in ("0", "false", "no")
+
+
+def _env_int(name, default):
+    try:
+        return int(str(os.environ.get(name, default)).strip())
+    except Exception:
+        return default
+
+
+LATE_GUARANTEE = _env_flag("LATE_GUARANTEE", "0")
+LATE_AFTER_MIN = max(1, _env_int("LATE_AFTER_MIN", 20))
+LATE_COMP_UC = max(0, _env_int("LATE_COMP_UC", 0))
+LATE_MAX_TRIES = 3
+OPEN_HOUR = 9
+CLOSE_HOUR = 23
+
+# What /health reports, so a deploy can be proved from outside: the code that
+# answers is the code that was pushed, not the code someone meant to push.
+BUILD_MARKER = "2026-12-24 owner summary on two numbers"
+
+
+def open_minutes_between(start_ts, end_ts):
+    """Minutes that fall inside opening hours (09:00-23:00 Cairo).
+
+    Closed time never counts, so an order placed at 22:55 does not turn late
+    overnight: it picks up where it stopped when the shop opens at 09:00.
+    """
+    try:
+        start = datetime.fromtimestamp(float(start_ts), CAIRO_TZ)
+        end = datetime.fromtimestamp(float(end_ts), CAIRO_TZ)
+    except Exception:
+        return 0
+    if end <= start:
+        return 0
+    total = 0.0
+    day = start.date()
+    guard = 0
+    while day <= end.date() and guard < 400:
+        guard += 1
+        o_open = datetime(day.year, day.month, day.day, OPEN_HOUR, 0, tzinfo=CAIRO_TZ)
+        o_close = datetime(day.year, day.month, day.day, CLOSE_HOUR, 0, tzinfo=CAIRO_TZ)
+        lo = max(start, o_open)
+        hi = min(end, o_close)
+        if hi > lo:
+            total += (hi - lo).total_seconds()
+        day += timedelta(days=1)
+    return int(total // 60)
+
+
+def late_notice_text(order_id):
+    """The one line the customer gets when the shop is late."""
+    body = ("⏱️ طلبك رقم " + str(order_id) + " اتأخر عن الوقت اللي وعدناك بيه، "
+            "وآسفين على ده. شغالين عليه دلوقتي.")
+    if LATE_COMP_UC > 0:
+        body += "\n🎁 وهنضيفلك " + str(LATE_COMP_UC) + " شدة هدية على الطلب."
+    return body
+
+
+def late_admin_text(order_id, minutes, pkg):
+    body = ("⏱️ الطلب " + str(order_id) + " اتأخر — " + str(minutes)
+            + " دقيقة من غير تسليم (🎮 " + str(pkg) + ").\n"
+            "العميل اتبعتله سطر التأخير.")
+    if LATE_COMP_UC > 0:
+        body += "\n⚖️ الضمان: زوّد " + str(LATE_COMP_UC) + " شدة هدية على الطلب ده."
+    return body
+
+
+def claim_late(order_id, now):
+    """Mark the order late, once. True only for the call that wins."""
+    with orders_lock:
+        rec = orders.get(order_id)
+        if not rec:
+            return False
+        if rec.get("status") in ("ok", "no"):
+            return False
+        if rec.get("late") or int(rec.get("late_tries") or 0) >= LATE_MAX_TRIES:
+            return False
+        rec["late"] = int(now)
+        return True
+
+
+def release_late(order_id):
+    """The line did not go out: let the next pass try again, a few times."""
+    with orders_lock:
+        rec = orders.get(order_id)
+        if not rec:
+            return
+        rec["late"] = 0
+        rec["late_tries"] = int(rec.get("late_tries") or 0) + 1
+
+
+def tick_late(now=None):
+    """One pass of the late rule. Returns the orders it told the customer about."""
+    now = time.time() if now is None else now
+    if not LATE_GUARANTEE:
+        return []
+    try:
+        closed = get_closure_status()[0]
+    except Exception:
+        closed = False
+    if closed:
+        # Nothing is sent while the shop is shut - not at night, not in a
+        # prayer pause, not in maintenance. The clock keeps the time.
+        return []
+    with orders_lock:
+        items = [(oid, dict(rec)) for oid, rec in orders.items()]
+    told = []
+    for order_id, rec in items:
+        if rec.get("status") in ("ok", "no") or rec.get("late"):
+            continue
+        paid_at = rec.get("paid_at")
+        key = str(rec.get("key") or "")
+        if not paid_at or not key:
+            continue
+        minutes = open_minutes_between(paid_at, now)
+        if minutes < LATE_AFTER_MIN:
+            continue
+        if not claim_late(order_id, now):
+            continue
+        try:
+            res = send_text(key, late_notice_text(order_id))
+        except Exception as e:
+            print("late notice failed", mask_text(e, 120))
+            release_late(order_id)
+            continue
+        if is_tg(key):
+            # Telegram hands back the message; nothing means it did not go out.
+            went = res is not None
+        else:
+            went = getattr(res, "status_code", 200) < 300
+        if not went:
+            print("late notice not delivered", order_id)
+            release_late(order_id)
+            continue
+        try:
+            bot.send_message(ADMIN, late_admin_text(order_id, minutes, rec.get("pkg") or "-"))
+        except Exception as e:
+            print("late admin line failed", mask_text(e, 120))
+        log("late notice sent", order_id, minutes, "min")
+        told.append(order_id)
+    return told
+
+
+def late_loop():
+    tick = threading.Event()
+    while True:
+        tick.wait(60)
+        try:
+            tick_late()
+        except Exception as e:
+            print("late loop error", mask_text(e))
+
+# ---------------------------------------------------------------- helpers
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def mask(number):
+    """A phone number as it may appear in a log: last four digits only."""
+    d = "".join(ch for ch in str(number or "") if ch.isdigit())
+    if not d:
+        return "-"
+    return "****" + d[-4:] if len(d) > 4 else "****"
+
+
+_PHONE_RUN = re.compile(r"\d{9,15}")
+
+
+def mask_text(text, limit=200):
+    """Anything that goes to a log: phone-shaped runs are masked first.
+
+    Exceptions love to carry a customer's number (a dict key, a URL path), so
+    the sanitiser runs over the message, not just over the number we knew about.
+    """
+    return _PHONE_RUN.sub(lambda m: mask(m.group(0)), str(text or ""))[:limit]
+
+
+def digits(text):
+    return (text or "").translate(ARABIC_DIGITS)
+
+
+def norm_msisdn(value):
+    """Digits only, in international form, so 01204030139, 1204030139,
+    +20 120 403 0139 and 00201204030139 all compare equal."""
+    d = re.sub(r"\D", "", digits(str(value or "")))
+    if not d:
+        return ""
+    if d.startswith("00"):
+        d = d[2:]
+    if d.startswith("0"):
+        d = "20" + d[1:]
+    elif len(d) == 10 and d.startswith("1"):
+        d = "20" + d
+    return d
+
+
+def parse_test_numbers(raw):
+    out = set()
+    for part in re.split(r"[,;]+", raw or ""):
+        n = norm_msisdn(part)
+        if n:
+            out.add(n)
+    return out
+
+
+# Numbers exempt from the ID confirmation and the amount check, so the owner
+# can test the bot end to end. Comma-separated, any of the usual spellings.
+# No default on purpose: an unset variable must mean "nobody is exempt". A
+# hardcoded default silently turned the exemption back on whenever the variable
+# was removed, and the owner's own test order then skipped the name lookup.
+WA_TEST_NUMBERS = parse_test_numbers(os.environ.get("WA_TEST_NUMBERS", ""))
+
+
+def is_test_number(wa_id):
+    n = norm_msisdn(wa_id)
+    return bool(n) and n in WA_TEST_NUMBERS
+
+
+# ---- player name lookup ---------------------------------------------------
+# G2Bulk publishes a public checkPlayerId endpoint (no key, 120 calls a minute
+# per IP) that answers {"valid":"valid","name":"..."} or {"valid":"invalid"}.
+# It is a third party we do not control, so anything unexpected is an error and
+# the caller falls back to reading the number back to the customer.
+WA_NAME_LOOKUP = os.environ.get("WA_NAME_LOOKUP", "1").strip().lower() not in ("0", "false", "no")
+WA_LOOKUP_URL = "https://api.g2bulk.com/v1/games/checkPlayerId"
+WA_LOOKUP_TIMEOUT = float(os.environ.get("WA_LOOKUP_TIMEOUT", "10") or 10)
+WA_LOOKUP_TTL = int(os.environ.get("WA_LOOKUP_TTL", "600") or 600)
+# The supplier answers in well under a second when it is healthy. It has been
+# seen to stall on a real order, and a 4.5s cap turned that stall into "no
+# name": the customer got the read-back instead of the name check. One attempt
+# now gets a generous budget, and a second try only happens when the first one
+# failed fast, so a slow supplier costs the customer one wait, not two.
+WA_LOOKUP_UA = "TAHAWY-STORE-bot/1.0 (+https://tahawy-bot-merged.onrender.com)"
+
+_name_cache = {}
+_name_cache_lock = threading.Lock()
+
+
+def _cache_get(pid):
+    with _name_cache_lock:
+        rec = _name_cache.get(pid)
+        if rec is None:
+            return None
+        if (time.time() - rec[0]) < WA_LOOKUP_TTL:
+            return rec[1], rec[2]
+        _name_cache.pop(pid, None)
+    return None
+
+
+def _cache_put(pid, status, name):
+    with _name_cache_lock:
+        if len(_name_cache) > 500:
+            for k in list(_name_cache)[:200]:
+                _name_cache.pop(k, None)
+        _name_cache[pid] = (time.time(), status, name)
+
+
+def lookup_player_name(pid, key=""):
+    """('valid', name) | ('invalid', None) | ('error', None)."""
+    cached = _cache_get(pid)
+    if cached is not None:
+        return cached
+    if is_tg(key):
+        # A slow supplier must not look like a dead bot: show that he is being
+        # checked on. Cosmetic only, and never allowed to break the lookup.
+        try:
+            cid = tg_chat_id(key)
+            if cid is not None:
+                bot.send_chat_action(cid, "typing")
+        except Exception:
+            pass
+    body = {"game": "pubgm", "user_id": str(pid)}
+    last = ("error", None)
+    for attempt in (1, 2):
+        t0 = time.time()
+        fast = False
+        try:
+            r = requests.post(WA_LOOKUP_URL, json=body, timeout=WA_LOOKUP_TIMEOUT,
+                              headers={"User-Agent": WA_LOOKUP_UA,
+                                       "Accept": "application/json"})
+            ms = int((time.time() - t0) * 1000)
+            # An id that does not exist comes back as HTTP 400 with a JSON body
+            # {"valid":"invalid"}, not as a 200. Read the body on both.
+            if r.status_code in (200, 400):
+                try:
+                    d = r.json() or {}
+                except Exception:
+                    d = {}
+                status = d.get("valid")
+                name = str(d.get("name") or "").strip()
+                if status == "valid" and name:
+                    log("name lookup ok", ms)
+                    _cache_put(pid, "valid", name)
+                    return ("valid", name)
+                if status == "invalid":
+                    log("name lookup invalid", ms)
+                    _cache_put(pid, "invalid", None)
+                    return ("invalid", None)
+                log("name lookup odd shape", r.status_code, ms)
+            else:
+                log("name lookup http", r.status_code, ms)
+        except Exception as e:
+            fast = (time.time() - t0) < 2.0 and not isinstance(e, requests.exceptions.Timeout)
+            log("name lookup failed", type(e).__name__, int((time.time() - t0) * 1000))
+        # Retry only when the failure was quick and was not a timeout: a stall
+        # already spent the budget, and repeating it would just make the
+        # customer wait twice for the same silence.
+        if attempt == 1 and fast:
+            time.sleep(0.3)
+        else:
+            break
+    return last
+
+
+# ---------------------------------------------------------------- transport
+# The conversation engine talks to a customer through exactly these functions.
+# A session key says which channel: a phone number for WhatsApp, "tg:<id>" for
+# Telegram. Everything above this line is channel-blind.
+TG_PREFIX = "tg:"
+
+
+def is_tg(key):
+    return str(key or "").startswith(TG_PREFIX)
+
+
+def tg_chat_id(key):
+    try:
+        return int(str(key)[len(TG_PREFIX):])
+    except Exception:
+        return None
+
+
+def graph_post(payload):
+    r = requests.post(
+        f"{GRAPH}/{WA_PHONE_ID}/messages",
+        headers={"Authorization": f"Bearer {WA_TOKEN}", "Content-Type": "application/json"},
+        json=payload,
+        timeout=20,
+    )
+    if r.status_code >= 300:
+        log("send failed", r.status_code, r.text[:400])
+    return r
+
+
+def wa_upload_image(data, mime="image/jpeg"):
+    """Upload one image to WhatsApp and return its media id."""
+    try:
+        r = requests.post(
+            f"{GRAPH}/{WA_PHONE_ID}/media",
+            headers={"Authorization": f"Bearer {WA_TOKEN}"},
+            files={"file": ("refund.jpg", data, mime)},
+            data={"messaging_product": "whatsapp", "type": mime},
+            timeout=30,
+        )
+        if r.status_code >= 300:
+            log("media upload failed", r.status_code, r.text[:300])
+            return None
+        return (r.json() or {}).get("id")
+    except Exception as e:
+        log("media upload error", mask_text(e, 200))
+        return None
+
+
+def send_refund_proof(wa_id, file_id, line):
+    """Send the transfer screenshot to the customer on the channel the order
+    came from. A screenshot that cannot go out must not lose the message."""
+    if is_tg(wa_id):
+        cid = tg_chat_id(wa_id)
+        if cid is not None:
+            try:
+                bot.send_photo(cid, file_id, caption=line[:1024])
+                return True
+            except Exception as e:
+                print("refund photo failed", mask_text(e, 120))
+        return bool(send_text(wa_id, line))
+    mid = None
+    try:
+        f = bot.get_file(file_id)
+        mid = wa_upload_image(bot.download_file(f.file_path), "image/jpeg")
+    except Exception as e:
+        log("refund photo download failed", mask_text(e, 200))
+    if mid:
+        r = graph_post({
+            "messaging_product": "whatsapp",
+            "to": wa_id,
+            "type": "image",
+            "image": {"id": mid, "caption": line[:1024]},
+        })
+        try:
+            if r is not None and r.status_code < 300:
+                return True
+        except Exception:
+            pass
+    return bool(send_text(wa_id, line))
+
+
+def send_text(wa_id, body):
+    if is_tg(wa_id):
+        cid = tg_chat_id(wa_id)
+        if cid is None:
+            return None
+        try:
+            return bot.send_message(cid, body[:4096])
+        except Exception as e:
+            print("tg send failed", mask_text(e, 120))
+            return None
+    # The response goes back to the caller so a send that failed can be told
+    # apart from one that went out: every caller that ignores it is unchanged.
+    return graph_post(
+        {
+            "messaging_product": "whatsapp",
+            "to": wa_id,
+            "type": "text",
+            "text": {"body": body[:4096], "preview_url": False},
+        }
+    )
+
+
+def send_buttons(wa_id, body, buttons=None):
+    """Message with quick-reply buttons (max 3). Falls back to plain text."""
+    if is_tg(wa_id):
+        cid = tg_chat_id(wa_id)
+        if cid is None:
+            return None
+        try:
+            m = types.InlineKeyboardMarkup()
+            for i, t in (buttons or []):
+                m.add(types.InlineKeyboardButton(t[:60], callback_data=str(i)))
+            return bot.send_message(cid, body[:4096], reply_markup=m)
+        except Exception as e:
+            print("tg buttons failed", mask_text(e, 120))
+            return None
+    if not buttons:
+        buttons = [("cmd:menu", "🏠 القائمة الرئيسية"), ("cmd:support", "🛟 للشكوى والدعم")]
+    r = graph_post(
+        {
+            "messaging_product": "whatsapp",
+            "to": wa_id,
+            "type": "interactive",
+            "interactive": {
+                "type": "button",
+                "body": {"text": body[:1024]},
+                "action": {
+                    "buttons": [
+                        {"type": "reply", "reply": {"id": i, "title": t[:20]}}
+                        for i, t in buttons[:3]
+                    ]
+                },
+            },
+        }
+    )
+    if getattr(r, "status_code", 200) >= 300:
+        # Buttons are the only way in. If Meta refuses the interactive message
+        # there is nothing tappable left to offer, and asking for a typed
+        # command is the one thing the customer must never be asked for.
+        send_text(wa_id, body)
+
+
+def support_intro(wa_id, name=""):
+    s = get_session(wa_id, name)
+    s["step"] = "support"
+    if is_tg(wa_id):
+        # Telegram keeps the support text and the single button it has always
+        # had: nothing on this screen changes for a Telegram customer.
+        send_buttons(
+            wa_id,
+            "🛟 اكتب شكوتك 🛟\n📱 او كلمنا واتساب: " + MYNUM,
+            [("cmd:menu", "🏠 الرجوع للقائمة الرئيسية")],
+        )
+        return
+    # The customer is already inside WhatsApp, so the number is named as the
+    # support line and never as "WhatsApp": otherwise it reads as if he is being
+    # sent to WhatsApp from WhatsApp, and he cannot tell who he is talking to.
+    send_text(
+        wa_id,
+        "🛟 للشكوى والدعم\n\n"
+        "لو عندك مشكلة في طلب، اكتبها هنا وهنراجعها على طول.\n\n"
+        "ولو تحب تكلم حد من الفريق، ده رقم الدعم:\n" + SUPPORT_LINK,
+    )
+
+
+# The package-button face Telegram has always had, one emoji per package.
+TG_PKG_EMOJI = {"30UC": "🎮", "60UC": "🎮", "325UC": "🔥", "660UC": "💎", "1800UC": "👑",
+               "RP50": "🎟️", "RP100": "🎟️", "ELITE": "🎟️", "PRIME": "💠"}
+
+
+def tg_category_markup():
+    """The three categories, one per row: the whole main menu on a phone screen."""
+    m = types.InlineKeyboardMarkup()
+    for cat, label in CATEGORIES:
+        m.row(types.InlineKeyboardButton(label, callback_data="cat:" + cat))
+    return m
+
+
+def send_packages(wa_id, photo=True):
+    """Interactive menu: the categories first, then the packages inside one.
+
+    photo=True is the greeting a customer gets at /start (store photo, working
+    hours, categories). photo=False is the same menu as plain text, which is what
+    the back button returns him to.
+    """
+    if is_tg(wa_id):
+        cid = tg_chat_id(wa_id)
+        if cid is None:
+            return None
+        try:
+            m = tg_category_markup()
+            if photo:
+                # Telegram's own greeting: the store photo, the working-hours line
+                # and the categories, exactly as a Telegram customer sees it.
+                return bot.send_photo(
+                    cid,
+                    PHOTO_URL,
+                    caption="مرحبًا بك في " + STORE + "\n\n"
+                    "هام: علمًا أن مواعيد العمل الرسمية من الساعة 9 صباحًا حتى الساعة 11 مساءً\n\n"
+                    "شحن سريع وآمن وبسعر مناسب لك\n\n"
+                    "اختر القسم:",
+                    reply_markup=m,
+                )
+            return bot.send_message(cid, "اختر القسم:", reply_markup=m)
+        except Exception as e:
+            print("tg packages failed", mask_text(e, 120))
+            return None
+    rows = [
+        {
+            "id": f"pkg:{pkg}",
+            "title": f"{pkg} — {price} جنيه",
+            "description": f"شحن {pkg.replace('UC', '')} شدة ببجي",
+        }
+        for pkg, price in WA_CASH
+    ]
+    graph_post(
+        {
+            "messaging_product": "whatsapp",
+            "to": wa_id,
+            "type": "interactive",
+            "interactive": {
+                "type": "list",
+                "header": {"type": "text", "text": STORE},
+                "body": {
+                    "text": (
+                        "مرحبًا بك في " + STORE + "\n"
+                        "شحن سريع وآمن وبسعر مناسب لك\n\n"
+                        "اختر الباقة من القائمة 👇"
+                    )
+                },
+                "footer": {"text": "مواعيد العمل من 9 صباحًا حتى 11 مساءً"},
+                "action": {
+                    "button": "اعرض الباقات",
+                    "sections": [{"title": "الباقات المتاحة", "rows": rows}],
+                },
+            },
+        }
+    )
+
+
+def send_category(wa_id, cat):
+    """One category's packages, with a way back to the main menu."""
+    if not is_tg(wa_id):
+        send_packages(wa_id)
+        return None
+    cid = tg_chat_id(wa_id)
+    if cid is None:
+        return None
+    items = CATEGORY_ITEMS.get(cat)
+    if not items:
+        # A stale tap (an old message, or a category that no longer exists):
+        # the customer gets the menu he can act on, not a dead end.
+        return send_packages(wa_id, photo=False)
+    try:
+        m = types.InlineKeyboardMarkup()
+        m.row_width = 2
+        for pkg in items:
+            if pkg not in PRICE:
+                continue
+            m.add(types.InlineKeyboardButton(
+                TG_PKG_EMOJI.get(pkg, "🎟️") + " " + PRODUCT_LABEL.get(pkg, pkg)
+                + " - " + str(PRICE[pkg]) + "ج",
+                callback_data="pkg:" + str(pkg)))
+        m.row(types.InlineKeyboardButton(BACK_LABEL, callback_data="cat:main"))
+        return bot.send_message(
+            cid,
+            CATEGORY_TITLE.get(cat, "") + "\n\nاختر الباقة:",
+            reply_markup=m,
+        )
+    except Exception as e:
+        print("tg category failed", mask_text(e, 120))
+        return None
+
+
+def get_media(media_id, key=""):
+    """Return (bytes, content_type) for an inbound media id, or (None, None)."""
+    if is_tg(key):
+        # Telegram hands us a file id, not a WhatsApp media id.
+        try:
+            f = _call_with_timeout(bot.get_file, media_id)
+            path = getattr(f, "file_path", None)
+            if not path:
+                return None, None
+            r = requests.get("https://api.telegram.org/file/bot" + TOKEN + "/" + path, timeout=20)
+            if r.status_code >= 300:
+                log("tg media failed", r.status_code)
+                return None, None
+            return r.content, "image/jpeg"
+        except Exception as e:
+            log("tg media failed", repr(e)[:100])
+            return None, None
+    try:
+        r = requests.get(
+            f"{GRAPH}/{media_id}",
+            headers={"Authorization": f"Bearer {WA_TOKEN}"},
+            timeout=20,
+        )
+        if r.status_code >= 300:
+            log("media lookup failed", r.status_code, r.text[:300])
+            return None, None
+        url = r.json().get("url")
+        if not url:
+            return None, None
+        r2 = requests.get(url, headers={"Authorization": f"Bearer {WA_TOKEN}"}, timeout=60)
+        if r2.status_code >= 300:
+            log("media download failed", r2.status_code)
+            return None, None
+        return r2.content, r2.headers.get("Content-Type", "image/jpeg")
+    except Exception as e:
+        log("media error", mask_text(e))
+        return None, None
+
+
+def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id=None,
+                 register=True):
+    """Post the WhatsApp order into the admin chat the panel lives in."""
+    try:
+        markup = None
+        if order_id and wa_id:
+            markup = types.InlineKeyboardMarkup()
+            markup.add(
+                types.InlineKeyboardButton("🙋 استلمت", callback_data=f"wa:take:{order_id}"),
+            )
+            markup.add(
+                types.InlineKeyboardButton("✅ نعم تم الشحن", callback_data=f"wa:ok:{order_id}:{wa_id}"),
+                types.InlineKeyboardButton("❌ رفض", callback_data=f"wa:no:{order_id}:{wa_id}"),
+            )
+        markup = queue_wait_button(markup)
+        sent = None
+        if photo:
+            try:
+                sent = bot.send_photo(ADMIN, photo, caption=text[:1024], reply_markup=markup)
+            except Exception as e:
+                print("wa order photo failed", mask_text(e))
+        if sent is None:
+            sent = bot.send_message(ADMIN, text, reply_markup=markup)
+        # Record the message so the admin chat's own cleanup can delete the
+        # oldest orders later - WhatsApp orders used to be invisible to it.
+        if sent is not None and getattr(sent, "message_id", None):
+            state["admin_order_ids"].append(sent.message_id)
+            save_order_ids()
+            if order_id:
+                # The nudge replies to this message, so it has to be the card
+                # that is on screen now: a re-posted card moves the target.
+                remember_card_msg(order_id, sent.message_id)
+        if order_id and wa_id and register:
+            register_pending_order(order_id, wa_id)
+    except Exception as e:
+        print("wa order notify failed", mask_text(e))
+
+
+_issued_ids = set()
+
+
+def seed_issued_ids(ids):
+    """Remember ids we already handed out, so this process never repeats one."""
+    with counter_lock:
+        for i in ids:
+            if i:
+                _issued_ids.add(str(i))
+
+
+def counter_boot(recovery_status):
+    """Settle the order counter before this process hands out a number.
+
+    Three sources, highest wins: the panel carrier, the store file in the admin
+    chat, and the highest number among the carried orders. A wiped filesystem
+    cannot lower it, because none of those live on the filesystem.
+    """
+    global COUNTER_TRUSTED
+    vals = [int(counter.get("n") or 0)]
+    try:
+        with orders_lock:
+            for k in list(orders):
+                try:
+                    vals.append(int(str(k)))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    best = max(vals) if vals else 0
+    if recovery_status in ("error", "no_pin", "no_state_line"):
+        # Nothing was read that can settle the counter: the panel call failed,
+        # there is no pinned panel, or the pin carries no state line. A number
+        # already printed could be handed out again - 1001 after a chat was
+        # cleared - so this process issues collision-proof temporary ids
+        # instead, and the real numbers resume after a boot that can read the
+        # panel. A duplicate order number on a paying customer is the worse
+        # failure, so the unknown case is the safe one.
+        COUNTER_TRUSTED = False
+        log("order counter unreadable (" + str(recovery_status)
+            + ") - ids will be temporary until the panel is read")
+        return False
+    COUNTER_TRUSTED = True
+    counter["n"] = max(best, ORDER_START - 1)
+    log("order counter at boot:", counter["n"], "trusted")
+    return True
+
+
+def next_order_id():
+    """1001, 1002, 1003: a number the customer can repeat on the phone.
+
+    Never reused. The counter is durable in two places - the panel carrier,
+    rewritten after every customer message, and the store file in the admin
+    chat - and at boot the highest of those and of the carried orders wins.
+    """
+    if not COUNTER_TRUSTED:
+        # The counter could not be read: a number might repeat one already
+        # printed, so use a shape that cannot collide and say so on the card.
+        base = now_cairo()
+        with counter_lock:
+            candidate = "T-" + base.strftime("%m%d-%H%M%S")
+            step = 0
+            while candidate in _issued_ids:
+                step += 1
+                candidate = "T-" + base.strftime("%m%d-%H%M%S") + "-" + str(step)
+            _issued_ids.add(candidate)
+        if not _counter_warned["done"]:
+            _counter_warned["done"] = True
+            try:
+                bot.send_message(
+                    ADMIN,
+                    "⚠️ عدّاد أرقام الطلبات مش مقروء.\n"
+                    "الأرقام هتطلع مؤقتة (T-...) لحد ما البوت يقرأ اللوحة تاني، "
+                    "عشان ما نكررش رقم طلب قديم.",
+                )
+            except Exception:
+                pass
+        return candidate
+    with counter_lock:
+        n = int(counter.get("n") or 0)
+        if n < ORDER_START - 1:
+            n = ORDER_START - 1
+        n += 1
+        while str(n) in _issued_ids:
+            n += 1
+        counter["n"] = n
+        _issued_ids.add(str(n))
+    save_bot_state()
+    return str(n)
+
+
+# Whatever the panel or the order log already knows must never be reissued.
+try:
+    seed_issued_ids(list(orders.keys()))
+except Exception as e:
+    print("issued id seed failed", repr(e)[:120])
+
+
+# ---------------------------------------------------------------- conversation
+
+def menu_text():
+    lines = [
+        f"مرحبًا بك في {STORE}",
+        "",
+        "مواعيد العمل الرسمية من 9 صباحًا حتى 11 مساءً",
+        "شحن سريع وآمن وبسعر مناسب لك",
+        "",
+        "اختر الباقة من القائمة 👇",
+    ]
+    for i, (pkg, price) in enumerate(WA_CASH, 1):
+        lines.append(f"{i}) {pkg} — {price} جنيه")
+    return "\n".join(lines)
+
+
+SIZE_TO_PKG = {pkg.replace("UC", ""): pkg for pkg, _ in WA_CASH}
+
+
+def parse_package(text):
+    """Accept the menu number (1-5), the size alone (30, 60, 325, 660, 1800),
+    or the label in any case and spacing (30UC, 60uc, "325 UC")."""
+    t = digits(text).strip().upper().replace(" ", "")
+    if not t:
+        return None
+    if t.isdigit() and 1 <= int(t) <= len(WA_CASH):
+        return WA_CASH[int(t) - 1][0]
+    if t in SIZE_TO_PKG:
+        return SIZE_TO_PKG[t]
+    if t.endswith("UC") and t[:-2] in SIZE_TO_PKG:
+        return SIZE_TO_PKG[t[:-2]]
+    return None
+
+
+# Which payment methods each channel offers, as data. Adding or removing a
+# method is one line here, and a channel that does not list a method never
+# mentions it: no greyed button, no refusal after he has chosen it.
+PAY_METHODS = {
+    "whatsapp": ("cash",),
+    "telegram": ("cash", "binance"),
+}
+PAY_LABEL = {"cash": "👛 محفظة كاش", "binance": "🔶 Binance"}
+
+
+def pay_methods_for(key):
+    return PAY_METHODS["telegram" if is_tg(key) else "whatsapp"]
+
+
+def pay_offered(key, method):
+    return method in pay_methods_for(key)
+
+
+def send_photo_url(key, url, caption=""):
+    """Send an image by URL. Only Telegram is implemented: no WhatsApp customer
+    flow asks for one, and a method his channel does not offer never reaches
+    its instructions."""
+    if not is_tg(key):
+        return None
+    cid = tg_chat_id(key)
+    if cid is None:
+        return None
+    return bot.send_photo(cid, url, caption=caption)
+
+
+def ask_payment_method(wa_id, s):
+    """A channel that offers one method goes straight to its instructions, so
+    the WhatsApp customer sees exactly what he saw before. A channel that
+    offers more than one asks, using only what that channel offers - and only
+    what the product can be paid with."""
+    methods = [m for m in pay_methods_for(wa_id)
+               if m == "cash" or s.get("pkg") in USDT]
+    if len(methods) <= 1:
+        s["method"] = methods[0]
+        send_payment_prompt(wa_id, s)
+        return
+    s["step"] = "method"
+    send_buttons(
+        wa_id,
+        "👇 اختار طريقة الدفع 👇",
+        [("pay:" + m, PAY_LABEL.get(m, m)) for m in methods],
+    )
+
+
+def send_payment_prompt(wa_id, s):
+    method = s.get("method") or "cash"
+    if method == "binance" and s.get("pkg") not in USDT:
+        # No Binance price exists for this product, so it is never sold that
+        # way: the customer falls to cash without being told anything.
+        method = "cash"
+    if not pay_offered(wa_id, method):
+        # Not offered on his channel: he never sees it, and is never refused
+        # after choosing it - he just gets the method his channel has.
+        method = pay_methods_for(wa_id)[0]
+    if method == "binance":
+        amt = USDT[s["pkg"]]
+        send_text(wa_id, f"💸 حول {amt} USDT\n🔶 Binance: {BINANCE}")
+        steps = ("امشي على الخطوات في الصورة دي 👇\n"
+                 "1- دوس Pay\n2- دوس إرسال\n3- اختار إرسال إلى مستخدم Binance\n"
+                 "4- اكتب الـ ID ده: " + str(BINANCE) + "\n"
+                 "متحولش على عنوان ولا شبكة، بالـ ID بس\n\n📸 ابعت اسكرين التحويل 👇")
+        if send_photo_url(wa_id, BINANCE_PHOTO_URL, steps) is None:
+            send_text(wa_id, steps)
+        return
+    if is_tg(wa_id) and s.get("pkg") in dict(WA_CASH):
+        # Telegram has always shown the UC cash price list before the
+        # instruction; the id question already went out at the package tap, so
+        # it is not repeated here. A pass or premium order has no list to show,
+        # and the amount it pays is named in the instruction itself.
+        lines = ["💳 محفظة كاش 💳"]
+        for pkg, price in CASH.items():
+            lines.append(TG_PKG_EMOJI.get(pkg, "🎮") + " " + pkg + " ب " + str(price) + " جنيه")
+        send_text(wa_id, "\n".join(lines) + "\n")
+    send_text(
+        wa_id,
+        f"💸 حوّل {PRICE[s['pkg']]} جنيه على محفظة فودافون كاش:\n{WA_WALLET}\n\n"
+        "ابعت اسكرين التحويل هنا 👇",
+    )
+
+
+def ask_id_confirm(wa_id, s, pid):
+    """Read the id back before it reaches the admin: a transposed digit here
+    sends the coins to a stranger. One place, so a resumed conversation asks
+    exactly the same question as a fresh one."""
+    pid = str(pid)
+    s["pubg_pending"] = pid
+    s.pop("pending_name", None)
+    s["step"] = "confirm_id"
+    if WA_NAME_LOOKUP and not s.get("no_lookup"):
+        status, game_name = lookup_player_name(pid, wa_id)
+        if status == "invalid":
+            # A wrong ID is worth stopping here: it cannot be topped up.
+            s["pubg_pending"] = None
+            s["step"] = "player_id"
+            send_text(wa_id, "الـ ID ده مش موجود في ببجي ❌\nراجعه من البروفايل واكتبه تاني 👇")
+            return
+        if status == "valid" and game_name:
+            s["pending_name"] = game_name
+            send_buttons(
+                wa_id,
+                "الاسم المسجل على الـ ID ده:\n\n" + game_name
+                + "\n\nاسمك " + game_name + "؟",
+                [("idok", "✅ صح"), ("idno", "❌ غلط")],
+            )
+            return
+    send_buttons(
+        wa_id,
+        "الـ ID اللي هتشحن عليه:\n\n"
+        + " ".join(pid)
+        + "\n\nراجعه كويس — لو فيه رقم غلط الشحن هيروح لحساب تاني.",
+        [("idok", "✅ صح"), ("idno", "❌ غلط")],
+    )
+
+
+def resume_flow(wa_id, s, name="", confirm_tap=False):
+    """A button tapped late resumes the conversation instead of dumping the
+    customer at the menu. True when there was something to resume."""
+    if not s:
+        return False
+    step = s.get("step")
+    pid = str(s.get("pubg_pending") or s.get("pubg") or "")
+    if confirm_tap and pid:
+        # He tapped صح or غلط: the answer belongs to the id question, so ask it
+        # again with the same two buttons rather than guess what he meant.
+        ask_id_confirm(wa_id, s, pid)
+        return True
+    if step == "confirm_id" and pid:
+        ask_id_confirm(wa_id, s, pid)
+        return True
+    if step == "player_id":
+        send_text(wa_id, "اكتب الـ ID 👇")
+        return True
+    if step == "method":
+        ask_payment_method(wa_id, s)
+        return True
+    if step == "proof":
+        if not s.get("method"):
+            ask_payment_method(wa_id, s)
+            return True
+        send_payment_prompt(wa_id, s)
+        return True
+    if step == "offer_id" and s.get("pkg"):
+        try:
+            if offer_last_id(wa_id, s, s.get("pkg")):
+                return True
+        except Exception:
+            pass
+    if step == "offer_sender":
+        try:
+            if offer_last_sender(wa_id, s):
+                return True
+        except Exception:
+            pass
+    if step == "confirm_sender" and s.get("sender_pending"):
+        ask_sender_confirm(wa_id, s, str(s.get("sender_pending")))
+        return True
+    if step == "sender":
+        send_text(wa_id, "تمام ✅ اكتب رقم الموبايل اللي حوّلت منو 📱")
+        return True
+    if step == "done":
+        send_buttons(wa_id, "طلبك تحت المراجعة ✅")
+        return True
+    if pid:
+        # Nothing waiting, but this number did have an id in play: ask again.
+        ask_id_confirm(wa_id, s, pid)
+        return True
+    return False
+
+
+def confirm_player_id(wa_id, s, ok):
+    if ok:
+        s["pubg"] = s.get("pubg_pending") or ""
+        s["pubg_pending"] = None
+        s["id_confirmed"] = True
+        s["step"] = "proof"
+        send_text(wa_id, "تمام ✅ اتأكدنا من الـ ID: " + " ".join(str(s["pubg"])))
+        ask_payment_method(wa_id, s)
+        return
+    s["pubg_pending"] = None
+    s["pending_name"] = None
+    s["id_confirmed"] = False
+    s["step"] = "player_id"
+    send_text(wa_id, "ماشي، اكتب الـ ID تاني بالراحة 👇")
+
+
+def choose_package(wa_id, pkg, name=""):
+    s = get_session(wa_id, name)
+    s["pkg"] = pkg
+    s["step"] = "player_id"
+    # A returning customer: offer the id he used last time, with its age, and
+    # let him tap. A new customer sees exactly the old flow.
+    if WA_CONFIRM_ID and not is_test_number(wa_id):
+        try:
+            if offer_last_id(wa_id, s, pkg):
+                return
+        except Exception as e:
+            print("last id offer failed", repr(e)[:120])
+            s["step"] = "player_id"
+    # No interim "we are checking" line: the customer types the id and the next
+    # thing he sees is the name itself.
+    if is_tg(wa_id):
+        # Telegram has always answered a package tap with the store photo and
+        # its own store line; the id question rides in the caption. No buttons
+        # here: the method menu comes after the id, not at this step.
+        caption = (
+            f"✅ اخترت {PRODUCT_LABEL.get(pkg, pkg)} — {PRICE[pkg]} جنيه\n🔥 TAHAWY STORE 🔥\n\n"
+            "اكتب ID اللاعب في ببجي.\n"
+            "هتلاقيه في اللعبة: البروفايل ← ID"
+        )
+        if send_photo_url(wa_id, PHOTO_URL, caption) is not None:
+            return
+    send_text(
+        wa_id,
+        f"✅ اخترت {PRODUCT_LABEL.get(pkg, pkg)} — {PRICE[pkg]} جنيه\n\n"
+        "اكتب ID اللاعب في ببجي.\n"
+        "هتلاقيه في اللعبة: البروفايل ← ID",
+    )
+
+
+def _session_expired(s):
+    """True when the conversation is older than the resume window."""
+    ts = s.get("ts")
+    if not ts:
+        return False
+    try:
+        return (time.time() - int(ts)) > WA_SESSION_TTL_MIN * 60
+    except Exception:
+        return False
+
+
+def new_session(wa_id, name=""):
+    with wa_state_lock:
+        wa_state[wa_id] = {"step": "menu", "name": name}
+        return wa_state[wa_id]
+
+
+def get_session(wa_id, name=""):
+    with wa_state_lock:
+        s = wa_state.get(wa_id)
+        if s is None:
+            s = {"step": "menu", "name": name}
+            wa_state[wa_id] = s
+        return s
+
+
+def ask_sender_confirm(wa_id, s, sender):
+    """Show the number back and wait for a tap: one wrong digit here makes the
+    order impossible to match against the wallet."""
+    sender = str(sender or "").replace(" ", "")
+    s["sender_pending"] = sender
+    s["step"] = "confirm_sender"
+    send_buttons(
+        wa_id,
+        "هتحوّل من الرقم ده؟\n\n" + sender + "\n\n"
+        "راجعه كويس — لو فيه رقم غلط مش هنعرف نطابق التحويل.",
+        [("sndok", "✅ أيوه"), ("sndno", "❌ لأ، هكتبه تاني")],
+    )
+
+
+def finish_order(wa_id, s, sender, name=""):
+    """The one way an order is created. Nothing reaches this without the number
+    it was transferred from having been confirmed."""
+    s["sender"] = sender
+    s["step"] = "done"
+    order_id = next_order_id()
+    s["order_id"] = order_id
+    if is_tg(wa_id):
+        # Telegram keeps the two messages it has always sent here, word for
+        # word, buttons on the first one.
+        send_buttons(
+            wa_id,
+            "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍",
+            [("cmd:menu", "🔄 معاملة اخري"), ("cmd:support", "🛟 للشكوى والدعم")],
+        )
+        send_text(wa_id, "⏱️ الوقت المقدر من 1 الي 10 دقائق كحد اقصي ⏰")
+    else:
+        send_buttons(
+            wa_id,
+            "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍\n"
+            "🆔 رقم طلبك: " + str(order_id) + "\n"
+            + "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى",
+        )
+    history_line = customer_history_line(wa_id)
+    # The card says which channel the order came from: after the merge a
+    # Telegram order was labelled "WhatsApp" with "tg:12345" as the number.
+    if is_tg(wa_id):
+        head_line = "🆕 طلب جديد (تيليجرام)\n"
+        contact_line = f"💬 حساب التيليجرام: {tg_chat_id(wa_id) or wa_id}"
+    else:
+        head_line = "🆕 طلب جديد (واتساب)\n"
+        contact_line = f"💬 رقم الواتساب: {wa_id}"
+    summary = (
+        head_line
+        + f"🆔 رقم الطلب: {order_id}\n"
+        f"🎮 الباقة: {PRODUCT_LABEL.get(s['pkg'], s['pkg'])}\n"
+        f"💰 السعر: {PRICE[s['pkg']]} جنيه\n"
+        f"🔢 ID اللاعب: {s['pubg']}\n"
+        + f"📱 الرقم اللي حوّل منه: {sender}\n"
+        + contact_line
+    )
+    # No empty label on the card: a line with nothing in it is noise on a
+    # card he reads on a phone.
+    if str(s.get("name") or "").strip():
+        summary += "\n👤 الاسم: " + str(s["name"]).strip()
+    if s.get("pending_name"):
+        summary += "\n🎮 الاسم في اللعبة: " + str(s["pending_name"])
+    if is_test_number(wa_id):
+        summary += "\n🧪 طلب تجريبي — رقم المالك: تم تخطي تأكيد الـ ID ومطابقة المبلغ"
+    else:
+        if WA_CONFIRM_ID:
+            if s.get("id_confirmed"):
+                summary += ("\n✅ العميل أكّد الاسم: " + str(s["pending_name"])) if s.get("pending_name") else "\n✅ العميل أكّد الـ ID بنفسه"
+            else:
+                summary += "\n⚠️ الـ ID مش متأكد من العميل"
+        if WA_RECEIPT_OCR and receipt_ocr is not None:
+            # Two independent verdicts, each from the picture: what the
+            # receipt says against what the order is. Neither claims to have
+            # verified the transfer - only what the image reads.
+            price = PRICE.get(s.get("pkg"))
+            seen_amount = s.get("ocr_amount")
+            if seen_amount is None:
+                summary += "\n⚠️ المبلغ غير مقروء من الاسكرين — راجع التحويل"
+            elif price is not None and int(seen_amount) == int(price):
+                summary += "\n✅ المبلغ مطابق: " + str(seen_amount) + " جنيه"
+            else:
+                summary += ("\n⚠️ المبلغ غير مطابق — الاسكرين بيقول " + str(seen_amount)
+                            + " والطلب " + str(price) + " جنيه")
+            seen_pkg = s.get("ocr_package")
+            # A package that is not in the price list is a misread, and a
+            # misread must stay silent rather than accuse the customer.
+            if seen_pkg and seen_pkg in PRICE and seen_pkg != s.get("pkg"):
+                summary += ("\n⚠️ الباقة في الاسكرين " + str(seen_pkg)
+                            + " والطلب " + str(s.get("pkg")))
+    with wa_orders_lock:
+        wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
+    paid = s.get("amount") if s.get("amount") is not None else PRICE[s["pkg"]]
+    record_order(order_id, s["pkg"], s["pubg"], wa_id, paid)
+    # Remember what he ordered with, off the request thread so the card is
+    # not held up by a Telegram upload.
+    try:
+        threading.Thread(target=lambda: customers_remember(wa_id, pid=s.get("pubg"), sender=sender),
+                         daemon=True).start()
+    except Exception as e:
+        print("customer memory thread failed", repr(e)[:120])
+    proof = s.get("proof")
+    if proof is None and s.get("proof_media_id"):
+        # restored session: the bytes do not ride on the panel, only the id
+        try:
+            proof, ctype2 = get_media(s["proof_media_id"], wa_id)
+            if proof is not None:
+                s["proof"] = proof
+                s["proof_type"] = ctype2 or s.get("proof_type") or "image/jpeg"
+        except Exception as e:
+            print("proof refetch failed", mask_text(e, 120), flush=True)
+    summary += "\n" + history_line
+    if not COUNTER_TRUSTED:
+        summary += "\n⚠️ العدّاد مش مقروء — الرقم مؤقت"
+    remember_card(order_id, summary, proof, s.get("proof_type", "image/jpeg"), wa_id)
+    notify_admin(summary, proof, s.get("proof_type", "image/jpeg"),
+                 order_id=order_id, wa_id=wa_id)
+    # No panel redraw here on purpose: a redraw would land under the order and
+    # push it up the chat, which is how he misses one. The panel redraws when
+    # he acts, or at the next order transition.
+    return
+
+
+def handle_text(wa_id, text, name=""):
+    if owner_wa_command(wa_id, text):
+        return
+    t = digits(text or "").strip()
+    low = t.lower()
+    s = get_session(wa_id, name)
+
+    if low in ("قائمة", "القائمة", "منيو", "menu", "start", "ابدأ", "ابدا", "/start", "0",
+               "hi", "hello", "hey", "السلام عليكم", "مرحبا", "مرحباً", "هاي",
+               "صباح الخير", "مساء الخير", "ازيك", "إزيك"):
+        new_session(wa_id, name)
+        send_packages(wa_id)
+        return
+
+    if s["step"] == "offer_id":
+        typed = (t or "").replace(" ", "")
+        if typed.isdigit() and 6 <= len(typed) <= 15:
+            # He typed the id instead of tapping the offer: same confirmation.
+            ask_id_confirm(wa_id, s, typed)
+            return
+    if s["step"] == "offer_sender":
+        typed = (t or "").replace(" ", "")
+        if typed.isdigit() and 9 <= len(typed) <= 15:
+            s["step"] = "sender"
+            handle_text(wa_id, typed, name)
+            return
+
+    if s["step"] == "menu":
+        pkg = parse_package(t)
+        if not pkg:
+            send_text(wa_id, "مش فاهم اختيارك 🙏 اختار من القائمة:")
+            send_packages(wa_id)
+            return
+        choose_package(wa_id, pkg, name)
+        return
+
+    if s["step"] == "player_id":
+        pid = t.replace(" ", "")
+        if WA_NAME_LOOKUP and not s.get("no_lookup") and pid in ("تخطي", "تخطى", "skip"):
+            # He declined the name check. Nothing leaves the bot; he gets the
+            # spaced read-back instead. The prompt never offers this, so only a
+            # customer who types it himself ever reaches this branch.
+            s["no_lookup"] = True
+            send_text(wa_id, "تمام، هنكمل على طول.\nاكتب الـ ID 👇")
+            return
+        if not pid.isdigit() or not (6 <= len(pid) <= 15):
+            send_text(wa_id, "الـ ID لازم يكون أرقام بس (من 6 لـ 15 رقم).\nاكتبه تاني 👇")
+            return
+        if WA_CONFIRM_ID and not is_test_number(wa_id):
+            ask_id_confirm(wa_id, s, pid)
+            return
+        s["pubg"] = pid
+        s["step"] = "proof"
+        send_payment_prompt(wa_id, s)
+        return
+
+    if s["step"] == "confirm_id":
+        answer = low.replace(" ", "")
+        if answer in ("idok", "1", "صح", "✅صح", "نعم", "ايوه", "أيوه", "yes", "y"):
+            confirm_player_id(wa_id, s, True)
+            return
+        if answer in ("idno", "2", "غلط", "❌غلط", "لا", "لأ", "no", "n"):
+            confirm_player_id(wa_id, s, False)
+            return
+        send_buttons(
+            wa_id,
+            "راجع الـ ID: " + " ".join(str(s.get("pubg_pending") or "")) + "\nصح ولا غلط؟",
+            [("idok", "✅ صح"), ("idno", "❌ غلط")],
+        )
+        return
+
+    if s["step"] == "amount":
+        # The typed amount is gone from the flow. An order already sitting at
+        # this step during the deploy moves on without anything being judged.
+        s["amount"] = None
+        s["amount_ok"] = None
+        s["step"] = "sender"
+        send_text(wa_id, "تمام ✅ اكتب رقم الموبايل اللي حوّلت منو 📱")
+        return
+
+    if s["step"] == "proof":
+        send_text(wa_id, "مستني اسكرين التحويل 📸\nابعت صورة التحويل هنا 👇")
+        return
+
+    if s["step"] == "sender":
+        sender = t.replace(" ", "")
+        if not sender.isdigit() or not (9 <= len(sender) <= 15):
+            send_text(wa_id, "اكتب رقم الموبايل اللي حوّلت منه (أرقام بس) 📱")
+            return
+        ask_sender_confirm(wa_id, s, sender)
+        return
+
+    if s["step"] == "confirm_sender":
+        answer = low.replace(" ", "")
+        if answer in ("sndok", "1", "صح", "✅صح", "نعم", "ايوه", "أيوه", "yes", "y"):
+            finish_order(wa_id, s, str(s.get("sender_pending") or ""))
+            return
+        if answer in ("sndno", "2", "غلط", "❌غلط", "لا", "لأ", "no", "n"):
+            s["step"] = "sender"
+            s["sender_pending"] = None
+            send_text(wa_id, "تمام، اكتب الرقم تاني 👇")
+            return
+        ask_sender_confirm(wa_id, s, str(s.get("sender_pending") or ""))
+        return
+
+    if s["step"] == "support":
+        s["step"] = "done"
+        send_buttons(wa_id, "✅ وصلتنا شكوتك وهنراجعها ونرد عليك في أسرع وقت 🙏")
+        notify_admin(
+            "🛟 شكوى جديدة (واتساب)\n"
+            f"💬 رقم الواتساب: {wa_id}\n"
+            f"👤 الاسم: {s.get('name') or '-'}\n\n"
+            f"{t[:900]}"
+        )
+        # No redraw after the complaint for the same reason: it would bury it.
+        return
+
+    if s["step"] == "done":
+        send_buttons(wa_id, "طلبك تحت المراجعة ✅")
+        return
+
+    # A customer asking a question mid-order keeps his place: only a finished
+    # or idle conversation starts over. This also protects the human-reply path,
+    # which will forward from exactly here.
+    if s.get("step") not in WA_SESSION_IDLE_STEPS:
+        try:
+            if resume_flow(wa_id, s, name):
+                return
+        except Exception as e:
+            print("resume after unknown text failed", repr(e)[:120])
+    new_session(wa_id, name)
+    # The tappable list, never the plain-text menu: the customer taps a package.
+    send_packages(wa_id)
+
+
+def handle_image(wa_id, media_id, mime, name=""):
+    s = get_session(wa_id, name)
+    if s["step"] not in ("proof", "menu"):
+        send_buttons(wa_id, "وصلت الصورة ✅ بس محتاجين نكمل الطلب الأول.")
+        return
+    if s["step"] == "menu":
+        send_text(wa_id, "وصلت الصورة ✅ اختار الباقة من القائمة:")
+        send_packages(wa_id)
+        return
+    body, ctype = get_media(media_id, wa_id)
+    if body is None:
+        send_text(wa_id, "مقدرتش أستلم الصورة 😕\nابعت اسكرين التحويل تاني 👇")
+        return
+    s["proof"] = body
+    s["proof_media_id"] = media_id
+    s["proof_type"] = ctype or mime or "image/jpeg"
+    # Read the receipt while the picture is in hand: the card is built later, at
+    # the sender step, and nothing about the money is asked of the customer.
+    if WA_RECEIPT_OCR and receipt_ocr is not None:
+        try:
+            read = receipt_ocr.read_receipt(body)
+        except Exception as e:
+            read = {"amount": None, "package": None, "reason": repr(e)[:120]}
+        s["ocr_amount"] = read.get("amount")
+        s["ocr_package"] = read.get("package")
+        s["ocr_reason"] = (read.get("reason") or "")[:120]
+        log("receipt read:", read.get("amount"), read.get("package"), (read.get("reason") or "")[:60])
+    s["step"] = "sender"
+    try:
+        if offer_last_sender(wa_id, s):
+            send_admin_panel("📸 وصل إثبات تحويل واتساب — في انتظار تأكيد رقم المُحوِّل")
+            return
+    except Exception as e:
+        print("last sender offer failed", repr(e)[:120])
+        s["step"] = "sender"
+    send_text(wa_id, "تمام ✅ وصل الاسكرين\nدلوقتي اكتب الرقم اللي حوّلت منو 📱")
+    # Redraw so this step reaches the panel, which is the only place a restart
+    # can read it back from.
+    send_admin_panel("📸 وصل إثبات تحويل واتساب — في انتظار رقم المُحوِّل")
+
+
+def wa_send_closed(wa_id):
+    """Same closed / maintenance message the Telegram side sends, with a way out."""
+    try:
+        body = customer_closed_text()
+    except Exception:
+        body = "مرحبًا بك في TAHAWY STORE\n\nنعتذر، البوت متوقف مؤقتًا. جرب تاني بعد شوية 🙏"
+    if is_tg(wa_id):
+        # Telegram keeps the two buttons it has always shown here, with today's
+        # labels: the WhatsApp support link and the retry. The retry carries the
+        # engine's menu callback, which is what "main" did on the old flow, so
+        # the button does the same thing it always did.
+        cid = tg_chat_id(wa_id)
+        if cid is None:
+            return None
+        m = types.InlineKeyboardMarkup()
+        m.add(types.InlineKeyboardButton("🛟 التواصل مع الدعم", url=SUPPORT_LINK))
+        m.add(types.InlineKeyboardButton("🔄 المحاولة مرة أخرى", callback_data="cmd:menu"))
+        try:
+            return bot.send_message(cid, body, reply_markup=m)
+        except Exception as e:
+            print("tg closed failed", mask_text(e, 120))
+            return None
+    send_buttons(wa_id, body, buttons=[("cmd:support", "🛟 للشكوى والدعم")])
+
+
+SESSION_LOCKS = {}
+SESSION_LOCKS_LOCK = threading.Lock()
+
+
+def _session_guard(wa_id):
+    with SESSION_LOCKS_LOCK:
+        lk = SESSION_LOCKS.get(wa_id)
+        if lk is None:
+            lk = threading.Lock()
+            SESSION_LOCKS[wa_id] = lk
+        return lk
+
+
+# The swap flag. Off by default: Telegram customers keep the old flow until
+# someone sets TG_ENGINE=1 in the service's environment. One variable, and it
+# is the only thing the night swap has to change.
+TG_ENGINE = os.environ.get("TG_ENGINE", "0").strip() == "1"
+
+
+def tg_engine_update(chat_id, kind, payload, name="", caption=""):
+    """Route one Telegram customer update into the conversation engine."""
+    if kind == "image" and caption:
+        cap = digits(caption).strip().replace(" ", "")
+        sess = wa_state.get(TG_PREFIX + str(chat_id)) or {}
+        if cap and sess.get("step") in ("player_id", "offer_id"):
+            return tg_feed(chat_id, "text", cap, name)
+    return tg_feed(chat_id, kind, payload, name)
+
+
+def tg_feed(uid, kind, payload, name=""):
+    """Feed a Telegram customer message into the conversation engine.
+
+    The engine sees the same message shape it sees from WhatsApp; only the
+    session key says which channel to answer on.
+    """
+    key = TG_PREFIX + str(uid)
+    msg = {"id": "tg-%s-%s" % (uid, time.time_ns()), "from": key,
+           "profile": {"name": (name or "").strip()}}
+    if kind == "text":
+        msg["type"] = "text"
+        msg["text"] = {"body": payload}
+    elif kind == "button":
+        msg["type"] = "interactive"
+        msg["interactive"] = {"button_reply": {"id": str(payload), "title": str(payload)}}
+    elif kind == "image":
+        msg["type"] = "image"
+        msg["image"] = {"id": payload, "mime_type": "image/jpeg"}
+    else:
+        msg["type"] = kind
+    return handle_message(msg)
+
+
+def handle_message(msg):
+    """Serialise one customer's messages: two deliveries must not both act on
+    the same step (which would create two orders from one conversation)."""
+    wa_id = (msg.get("from") or "").strip()
+    if not wa_id:
+        return
+    with _session_guard(wa_id):
+        try:
+            return _handle_message_inner(msg)
+        finally:
+            # The step the customer is on is now the state of record: a deploy
+            # a second later must not take it away.
+            try:
+                sess = wa_state.get(wa_id)
+                if sess is not None:
+                    sess["ts"] = int(time.time())
+                save_state_now()
+            except Exception as e:
+                print("wa state persist failed", repr(e)[:120])
+
+
+def _handle_message_inner(msg):
+    wa_id = (msg.get("from") or "").strip()
+    if not wa_id:
+        return
+    name = ((msg.get("profile") or {}).get("name") or "").strip()
+    mtype = msg.get("type")
+
+    # one state for both channels: the panel's maintenance / prayer / off switches
+    try:
+        if is_customer_blocked(wa_id):
+            # A customer in the middle of an order keeps his place: he is told
+            # where he stopped, and the session is left exactly as it is.
+            sess = wa_state.get(wa_id) or {}
+            step = sess.get("step")
+            if step and step not in WA_SESSION_IDLE_STEPS:
+                hint = {
+                    "player_id": "كنت بتكتب ID اللاعب",
+                    "proof": "كنت هتبعت اسكرين التحويل",
+                    "sender": "كنت هتكتب رقم المحوّل",
+                }.get(step, "كنت في نص الطلب")
+                send_text(
+                    wa_id,
+                    customer_closed_text()
+                    + "\n\n📌 طلبك محفوظ عندنا — " + hint + ".\n"
+                    "لما نفتح، كمّل من نفس الخطوة، مش محتاج تبدأ من الأول 🙏",
+                )
+            else:
+                wa_send_closed(wa_id)
+            return
+    except Exception as e:
+        print("wa closure check failed", e)
+
+    # A conversation that has been sitting longer than the window starts fresh:
+    # the screenshot and the price may be stale by then. Inside the window it
+    # resumes exactly where it stopped.
+    try:
+        old = wa_state.get(wa_id)
+        if old and old.get("step") not in WA_SESSION_IDLE_STEPS and _session_expired(old):
+            new_session(wa_id, name)
+            send_text(wa_id, "ابتدينا من الأول عشان الوقت طال 🙏")
+            send_packages(wa_id)
+            return
+    except Exception as e:
+        print("wa session expiry check failed", repr(e)[:120])
+
+    # A customer talking to the bot is the shop working, whatever he sends.
+    try:
+        note_activity()
+    except Exception:
+        pass
+
+    if mtype == "text":
+        handle_text(wa_id, (msg.get("text") or {}).get("body", ""), name)
+    elif mtype == "image":
+        img = msg.get("image") or {}
+        handle_image(wa_id, img.get("id"), img.get("mime_type"), name)
+    elif mtype == "interactive":
+        inter = msg.get("interactive") or {}
+        lr = inter.get("list_reply") or {}
+        br = inter.get("button_reply") or {}
+        rid = (lr.get("id") or br.get("id") or "").strip()
+        title = (lr.get("title") or br.get("title") or "").strip()
+        log("interactive reply", rid or title)
+        if rid in ("idok", "idno"):
+            sess = get_session(wa_id, name)
+            if sess.get("step") == "confirm_id":
+                confirm_player_id(wa_id, sess, rid == "idok")
+            elif not resume_flow(wa_id, sess, name, confirm_tap=True):
+                # Genuinely nothing to resume: start the order from the top.
+                new_session(wa_id, name)
+                send_packages(wa_id)
+            return
+        if rid in ("sndok", "sndno"):
+            sess = get_session(wa_id, name)
+            if rid == "sndok" and str(sess.get("sender_pending") or ""):
+                finish_order(wa_id, sess, str(sess.get("sender_pending")))
+            else:
+                sess["step"] = "sender"
+                sess["sender_pending"] = None
+                send_text(wa_id, "تمام، اكتب الرقم تاني 👇")
+            return
+        if rid in ("lastid_yes", "lastid_no"):
+            sess = get_session(wa_id, name)
+            rec = customers_get(wa_id) or {}
+            pid = str(rec.get("p") or "")
+            if rid == "lastid_yes" and pid and sess.get("pkg"):
+                # The lookup runs anyway: a stale id is caught by the name.
+                ask_id_confirm(wa_id, sess, pid)
+            else:
+                sess["step"] = "player_id"
+                send_text(wa_id, "اكتب ID اللاعب في ببجي.\nهتلاقيه في اللعبة: البروفايل ← ID")
+            return
+        if rid in ("lastsnd_yes", "lastsnd_no"):
+            sess = get_session(wa_id, name)
+            rec = customers_get(wa_id) or {}
+            snd = str(rec.get("s") or "")
+            if rid == "lastsnd_yes" and snd and sess.get("pubg"):
+                # The offer was the confirmation: he tapped أيوه on the number
+                # itself, so asking again would be asking twice.
+                finish_order(wa_id, sess, snd)
+            else:
+                sess["step"] = "sender"
+                send_text(wa_id, "تمام ✅ اكتب رقم الموبايل اللي حوّلت منو 📱")
+            return
+        if rid.startswith("pay:"):
+            sess = get_session(wa_id, name)
+            method = rid[4:]
+            if not sess.get("id_confirmed") or sess.get("step") not in ("method", "proof"):
+                # A method tap before the id is confirmed must not skip it.
+                if not resume_flow(wa_id, sess, name, confirm_tap=False):
+                    new_session(wa_id, name)
+                    send_packages(wa_id)
+                return
+            if pay_offered(wa_id, method):
+                sess["method"] = method
+                sess["step"] = "proof"
+                send_payment_prompt(wa_id, sess)
+            else:
+                ask_payment_method(wa_id, sess)
+            return
+        if rid.startswith("cat:"):
+            cat = rid[4:]
+            if cat == "main":
+                send_packages(wa_id, photo=False)
+            else:
+                send_category(wa_id, cat)
+            return
+        if rid.startswith("pkg:"):
+            pkg = rid[4:]
+            if pkg in PRICE:
+                choose_package(wa_id, pkg, name)
+                return
+        if rid == "cmd:menu":
+            new_session(wa_id, name)
+            send_packages(wa_id)
+            return
+        if rid == "cmd:support":
+            support_intro(wa_id, name)
+            return
+        if rid.startswith("pay:"):
+            handle_text(wa_id, "تم التحويل", name)
+            return
+        handle_text(wa_id, title or rid, name)
+    elif mtype == "button":
+        reply = (msg.get("button") or {}).get("text", "")
+        handle_text(wa_id, reply, name)
+    else:
+        send_buttons(wa_id, "محتاج رد بالكتابة أو صورة التحويل 📸")
+
+
+def process(payload):
+    for entry in payload.get("entry") or []:
+        for change in entry.get("changes") or []:
+            value = change.get("value") or {}
+            for msg in value.get("messages") or []:
+                mid = msg.get("id")
+                with seen_lock:
+                    if mid and (mid in seen or mid[-10:] in seen_tails):
+                        continue
+                    if mid:
+                        seen.append(mid)
+                        if len(seen) > 500:
+                            del seen[:250]
+                try:
+                    handle_message(msg)
+                except Exception as e:
+                    # Never leave the customer with silence, and never let a
+                    # failed order attempt vanish without telling the admin.
+                    log("handler error", mask(msg.get("from")), type(e).__name__, mask_text(e, 160))
+                    traceback.print_exc()
+                    wa_id = (msg.get("from") or "").strip()
+                    if wa_id:
+                        try:
+                            send_buttons(wa_id, "حصلت مشكلة مؤقتة عندنا 🙏\nابعت رسالتك تاني")
+                        except Exception as e2:
+                            log("customer apology failed", mask(wa_id), repr(e2)[:120])
+                        try:
+                            bot.send_message(
+                                ADMIN,
+                                "⚠️ رسالة واتساب فشلت من " + mask(wa_id) + "\n"
+                                + type(e).__name__ + ": " + mask_text(e) + "\n"
+                                + "العميل اتبعتله اعتذار — لو كان طلب، مش هيوصلك، فخليه يبعته تاني.",
+                            )
+                        except Exception as e3:
+                            log("admin failure notice failed", repr(e3)[:120])
+
+
+
+# ---------------------------------------------------------------- wa web hooks
+# ---------------------------------------------------------------- web
+
+def rss_mb():
+    """Resident memory of this process, in MB. 0 when it cannot be read."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024.0, 1)
+    except Exception:
+        pass
+    try:
+        import resource
+        return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+    except Exception:
+        return 0
+
+
+def tesseract_version():
+    """Empty when the runtime has no Tesseract, so /health says which image it is."""
+    try:
+        out = subprocess.run([os.environ.get("TESSERACT_BIN", "tesseract"), "--version"],
+                             capture_output=True, text=True, timeout=5)
+        return (out.stdout or out.stderr or "").splitlines()[0][:40]
+    except Exception:
+        return ""
+
+
+def tesseract_langs():
+    """The language data actually installed in this image."""
+    try:
+        out = subprocess.run([os.environ.get("TESSERACT_BIN", "tesseract"), "--list-langs"],
+                             capture_output=True, text=True, timeout=5)
+        lines = [l.strip() for l in (out.stdout or "").splitlines()[1:] if l.strip()]
+        return lines[:12]
+    except Exception:
+        return []
+
+
+@app.get("/health")
+def health():
+    return {
+        "ok": True,
+        "memory_mb": rss_mb(),
+        # One field a keyword monitor can watch: true only when this process is
+        # actually serving - polling its Telegram side and able to accept Meta's
+        # signed webhooks. Operator choices (auto mode, bot enabled) are not in
+        # it, so switching the shop to manual at night is not an outage.
+        "serving": bool(POLL_TELEGRAM and WA_APP_SECRET),
+        "receipt_ocr": bool(WA_RECEIPT_OCR and receipt_ocr is not None),
+        "tesseract": tesseract_version(),
+        "tesseract_langs": tesseract_langs(),
+        "configured": bool(WA_TOKEN and WA_PHONE_ID),
+        "telegram_polling": POLL_TELEGRAM,
+        "build": BUILD_MARKER,
+        # The commit this process was built from. Render injects it, so /health
+        # answers "what is deployed" without anyone remembering to edit a
+        # constant in the same commit they deploy.
+        "commit": (os.environ.get("RENDER_GIT_COMMIT") or "").strip()[:12],
+        "late_guarantee": bool(LATE_GUARANTEE),
+        "signature_enforced": bool(WA_APP_SECRET),
+        "bot_enabled": state.get("bot_enabled"),
+        "auto_mode": state.get("auto_mode"),
+        "recovery": RECOVERY_STATUS,
+    }
+
+
+@app.post("/ocr-probe")
+def ocr_probe():
+    """Read an image posted to this endpoint. Off unless OCR_PROBE_TOKEN is set.
+
+    It exists so the reading can be proven on a deployed image with real
+    screenshots without sending anything through WhatsApp. It reads only; it
+    never replies, never records an order and never touches a session.
+    """
+    token = os.environ.get("OCR_PROBE_TOKEN", "").strip()
+    if not token or receipt_ocr is None:
+        return {"ok": False, "error": "not enabled"}, 404
+    if request.headers.get("X-Probe-Token", "") != token:
+        return {"ok": False, "error": "forbidden"}, 403
+    raw = request.get_data() or b""
+    if not raw:
+        return {"ok": False, "error": "no image"}, 400
+    started = time.time()
+    try:
+        read = receipt_ocr.read_receipt(raw)
+    except Exception as e:
+        return {"ok": False, "error": repr(e)[:160], "elapsed": round(time.time() - started, 2)}, 500
+    return {"ok": True, "amount": read.get("amount"), "package": read.get("package"),
+            "reason": read.get("reason", ""), "elapsed": round(time.time() - started, 2),
+            "tesseract": tesseract_version(), "langs": tesseract_langs()}
+
+
+@app.get("/lookup-probe")
+def lookup_probe():
+    """One player-name lookup on the deployed service, for diagnosis only.
+
+    Guarded by a token derived from APP_SECRET, so it needs no new secret and
+    is useless without one. It reads only: no session, no order, no message.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"lookup-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    pid = (request.args.get("pid") or "").strip()
+    if not pid.isdigit() or len(pid) < 6:
+        return {"ok": False, "error": "pid"}, 400
+    started = time.time()
+    status, name = lookup_player_name(pid)
+    return {"ok": True, "status": status, "name": name,
+            "ms": int((time.time() - started) * 1000)}
+
+
+@app.get("/delivery-probe")
+def delivery_probe():
+    """Prove on the deployed service that a Telegram order's confirmation goes
+    to the customer's chat. Guarded like /lookup-probe: a token derived from
+    APP_SECRET, useless without it.
+
+    It builds one throwaway order with a Telegram key, settles it through the
+    same functions the button uses, sends the real confirmation to the admin's
+    own chat, and removes the record so nothing is left behind. It cannot press
+    a real button - it proves the handler's side of it.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"delivery-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    order_id = "TEST-" + time.strftime("%H%M%S")
+    key = TG_PREFIX + str(ADMIN)
+    with orders_lock:
+        orders[order_id] = {"status": "open", "pkg": "60UC", "pubg": "5123456789",
+                            "wa": mask(key), "amount": 55, "ts": time.strftime("%H:%M"),
+                            "key": key, "paid_at": int(time.time())}
+    try:
+        resolved = customer_key_for(order_id)
+        first = mark_delivered(order_id)
+        second = mark_delivered(order_id)
+        text = delivery_confirmation_text(order_id)
+        marker = None
+        try:
+            marker = bot.send_message(ADMIN, "🧪 اختبار الإصلاح — مش طلب حقيقي، تجاهل الرسالة اللي بعدها")
+        except Exception as e:
+            print("probe marker failed", mask_text(e, 120))
+        sent = None
+        try:
+            sent = send_buttons(resolved, text)
+        except Exception as e:
+            print("probe send failed", mask_text(e, 120))
+        # What the button used to hand the handler, split the way it is split:
+        # "tg" - which is the bug this fixes. Shown here so the fix is visible.
+        old_key = ("wa:ok:" + str(order_id) + ":tg:" + str(ADMIN)).split(":")[3]
+        return {"ok": True, "order": order_id, "key": resolved,
+                "chat_id": tg_chat_id(resolved),
+                "old_key_would_be": old_key,
+                "settled_once": first, "settled_twice": second,
+                "marker_sent": marker is not None, "confirmation_sent": sent is not None,
+                "text": text}
+    finally:
+        with orders_lock:
+            orders.pop(order_id, None)
+
+
+@app.get("/webhook")
+def verify():
+    args = request.args
+    if args.get("hub.mode") == "subscribe" and args.get("hub.verify_token") == WA_VERIFY_TOKEN:
+        return args.get("hub.challenge", ""), 200
+    return "forbidden", 403
+
+
+@app.post("/webhook")
+def webhook():
+    raw = request.get_data()
+    if not WA_APP_SECRET:
+        # Fail closed. Without the app secret there is no way to tell Meta from
+        # anyone else, so nothing is accepted. This must never silently pass.
+        log("REJECTED webhook: APP_SECRET is not set, refusing every event")
+        return "app secret not configured", 403
+    header = request.headers.get("X-Hub-Signature-256", "")
+    expected = "sha256=" + hmac.new(WA_APP_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+    if not header or not hmac.compare_digest(expected, header):
+        log("REJECTED webhook: bad or missing signature")
+        return "forbidden", 403
+    try:
+        payload = request.get_json(force=True, silent=True) or {}
+    except Exception:
+        payload = {}
+    threading.Thread(target=process, args=(payload,), daemon=True).start()
+    return "ok", 200
+
+
+
+
+POLL_TELEGRAM = os.environ.get("POLL_TELEGRAM", "1").strip().lower() not in ("0", "false", "no")
+
+if WA_APP_SECRET:
+    print("webhook signatures: ENFORCED (APP_SECRET set)")
+else:
+    print("webhook signatures: APP_SECRET MISSING - every WhatsApp webhook POST will be refused")
+
+if POLL_TELEGRAM:
+    threading.Thread(target=run_bot, daemon=True).start()
+else:
+    print("POLL_TELEGRAM=0 - telegram polling disabled for this instance")
+
+RECOVERY_ATTEMPTS = 3
+RECOVERY_RETRY_WAIT = 5
+
+# How many recent message ids ride on the panel. The panel is one Telegram
+# message (4096 characters), so this stays small on purpose.
+SEEN_PERSIST_MAX = 12
+ORDER_MSGS_PERSIST_MAX = 40
+
+# Latest recovery outcome, mirrored on /health so a silent thread cannot hide.
+RECOVERY_STATUS = "not started"
+
+
+def rlog(*parts):
+    """Recovery log line: always flushed, never buffered."""
+    print(*parts, flush=True)
+
+
+def set_recovery(status):
+    global RECOVERY_STATUS
+    RECOVERY_STATUS = status
+    rlog("startup recovery status:", status)
+
+
+def startup_panel_cleanup():
+    rlog("startup recovery thread started")
+    rlog("test-number exemption:", "off" if not WA_TEST_NUMBERS else "on for %d number(s)" % len(WA_TEST_NUMBERS))
+    rlog("player-name lookup:", "on" if WA_NAME_LOOKUP else "off")
+    set_recovery("thread started")
+    time.sleep(5)
+    if not POLL_TELEGRAM:
+        rlog("startup panel cleanup skipped: not the polling instance")
+        set_recovery("skipped: not the polling instance")
+        return
+    # Telegram is the source of record. Retry only when the call itself failed;
+    # a definitive answer (no pin, no state line) is reported and not retried.
+    status = "error"
+    for attempt in range(1, RECOVERY_ATTEMPTS + 1):
+        rlog("startup state recovery attempt", str(attempt) + "/" + str(RECOVERY_ATTEMPTS))
+        set_recovery("attempt " + str(attempt) + "/" + str(RECOVERY_ATTEMPTS))
+        try:
+            status = load_state_from_panel()
+        except Exception as e:
+            rlog("startup state recovery crashed:", repr(e)[:200])
+            status = "error"
+        if status != "error":
+            break
+        if attempt < RECOVERY_ATTEMPTS:
+            time.sleep(RECOVERY_RETRY_WAIT)
+    if status == "recovered":
+        rlog("startup state recovery: OK - panel state applied")
+        try:
+            customers_load()
+        except Exception as e:
+            rlog("customer memory load crashed:", repr(e)[:160])
+        try:
+            customers_cleanup_old()
+        except Exception as e:
+            rlog("customer file cleanup crashed:", repr(e)[:160])
+    elif status == "no_pin":
+        rlog("startup state recovery: no pinned panel yet - running on defaults, nothing was overwritten")
+    elif status == "no_state_line":
+        rlog("startup state recovery: pinned panel has no state line yet - running on defaults until the first panel redraw")
+    else:
+        rlog("startup state recovery GAVE UP after", RECOVERY_ATTEMPTS,
+             "attempts - running on defaults; the pinned panel was NOT read and the next panel redraw will overwrite its state line")
+    # The counter is settled before the first order of this process can be
+    # created: a number must never repeat one already printed.
+    try:
+        counter_boot(status)
+    except Exception as e:
+        rlog("order counter boot crashed:", repr(e)[:160])
+    # A deploy must not silence the alerts on an order that is still waiting.
+    try:
+        resume_pending_orders()
+        with pending_lock:
+            rlog("nudge list at boot:", {k: {"sent": v.get("sent"),
+                                             "card": card_msg_of(k)}
+                                         for k, v in pending_orders.items()})
+        rlog("order cards on record for the nudges:", len(card_msgs))
+    except Exception as e:
+        rlog("pending nudge resume crashed:", repr(e)[:200])
+    try:
+        cleanup_panels()
+        rlog("startup panel cleanup done")
+    except Exception as e:
+        rlog("startup panel cleanup failed:", repr(e)[:200])
+        set_recovery("cleanup failed: " + status)
+        return
+    # A boot must leave a panel behind: it is the only durable state, and the
+    # cleanup above used to leave the chat with none until something happened.
+    # Skip it when recovery errored, so an unread panel is never overwritten.
+    if status == "error":
+        rlog("startup panel redraw skipped: the old panel could not be read")
+        set_recovery("done: " + status)
+        return
+    try:
+        drawn = send_admin_panel("لوحة تحكم البوت — بعد إعادة التشغيل")
+        rlog("startup panel redraw:", "ok" if drawn else "failed")
+        rlog("startup command menu:", "ok" if register_commands() else "failed")
+        set_recovery("done: " + status + ("" if drawn else " (redraw failed)"))
+    except Exception as e:
+        rlog("startup panel redraw failed:", repr(e)[:200])
+        set_recovery("done: " + status + " (redraw failed)")
+
+threading.Thread(target=startup_panel_cleanup, daemon=True).start()
+
+if os.environ.get("WA_REMINDERS", "1").strip().lower() not in ("0", "false", "no"):
+    threading.Thread(target=reminder_loop, daemon=True).start()
+
+if os.environ.get("WA_QUIET_ALERT", "1").strip().lower() not in ("0", "false", "no"):
+    threading.Thread(target=quiet_alert_loop, daemon=True).start()
+
+if LATE_GUARANTEE:
+    threading.Thread(target=late_loop, daemon=True).start()
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
