@@ -1378,6 +1378,7 @@ def all_cb(c):
                     pass
                 return
             claim_order(order_id, c.from_user.id, who)
+            clear_pending_order(order_id)
             try:
                 bot.answer_callback_query(c.id, "تمام، الطلب معاك")
                 bot.send_message(ADMIN, "🙋 الطلب " + str(order_id) + " ماسكه: " + who)
