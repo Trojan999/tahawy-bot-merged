@@ -1335,11 +1335,68 @@ def do_reply(m):
     except:
         send_admin_panel("الايدي غلط ❌")
 
+
+# ---- website order cards: the press arrives here, the order lives on the site ----
+# When the site carries its order cards on this bot (ORDER_CARDS_VIA=shop), a press
+# on a card comes to this process, not to the site. So the decision is applied on the
+# site's own order record through its admin API, then the card is rewritten with no
+# buttons left, using the same two labels the site uses for itself.
+ORDER_API = (os.environ.get("ORDER_API") or "").rstrip("/")
+ORDER_TOKEN = os.environ.get("ORDER_ADMIN_TOKEN") or ""
+
+
+def is_site_order(data_):
+    """a press on a website order card: d:TH-... (deliver) or r:TH-... (reject)"""
+    if not data_ or ":" not in data_:
+        return False
+    head, code = data_.split(":", 1)
+    return head in ("d", "r") and code.upper().startswith("TH-")
+
+
+def forward_site_press(c):
+    code = c.data.split(":", 1)[1].upper()
+    action = "delivered" if c.data.startswith("d:") else "cancelled"
+    if not ORDER_API or not ORDER_TOKEN:
+        bot.answer_callback_query(c.id, "الربط بالموقع مش مضبوط. كلم الدعم.", show_alert=True)
+        return
+    body = json.dumps({"status": action}).encode()
+    req = urllib.request.Request(
+        ORDER_API + "/api/admin/orders/" + code + "/status",
+        data=body,
+        headers={"content-type": "application/json", "x-admin-token": ORDER_TOKEN},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            json.loads(r.read().decode())
+    except Exception as e:
+        print("site press failed:", e)
+        bot.answer_callback_query(c.id, "مش عارف اوصل للموقع دلوقتي. جرب تاني.", show_alert=True)
+        return
+    label = "✅ تم الشحن" if action == "delivered" else "❌ الطلب مرفوض"
+    base = c.message.caption if c.message.caption is not None else (c.message.text or "")
+    try:
+        if c.message.caption is not None:
+            bot.edit_message_caption(base + "\n\n" + label, c.message.chat.id,
+                                     c.message.message_id, reply_markup=None)
+        else:
+            bot.edit_message_text(base + "\n\n" + label, c.message.chat.id,
+                                  c.message.message_id, reply_markup=None)
+    except Exception as e:
+        print("card rewrite failed:", e)
+    bot.answer_callback_query(c.id, "تم")
+
+
 @bot.callback_query_handler(func=lambda c: True)
 def all_cb(c):
     uid = c.from_user.id
     d = c.data
     cid = c.message.chat.id
+    if is_site_order(d):
+        if uid != ADMIN:
+            bot.answer_callback_query(c.id, "الازرار دي للمتجر بس.", show_alert=True)
+            return
+        forward_site_press(c)
+        return
     bot.answer_callback_query(c.id)
     if TG_ENGINE and uid != ADMIN and not d.startswith("adm_"):
         return tg_engine_update(cid, "button", d, c.from_user.first_name or "")
