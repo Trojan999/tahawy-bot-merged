@@ -2259,6 +2259,22 @@ def resume_pending_orders(now=None):
     with orders_lock:
         snapshot = {k: dict(v) for k, v in orders.items()
                     if v.get("status") not in ("ok", "no")}
+    # An order with no creation time (an old record recovered from the panel)
+    # gets one now, and it is written down: without that, every deploy restarted
+    # its nudge count from zero and it never reached the end of the series.
+    filled = 0
+    with orders_lock:
+        for oid, rec in snapshot.items():
+            if int(rec.get("paid_at") or 0) <= 0:
+                orders[oid]["paid_at"] = int(now)
+                snapshot[oid]["paid_at"] = int(now)
+                filled += 1
+    if filled:
+        rlog("orders given a creation time at boot:", filled)
+        try:
+            save_state_now()
+        except Exception as e:
+            rlog("saving the recovered creation times failed:", repr(e)[:160])
     resumed = 0
     for order_id, rec in snapshot.items():
         with pending_lock:
