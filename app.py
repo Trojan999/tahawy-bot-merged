@@ -1849,11 +1849,11 @@ if "_PENDING_COUNTER" in globals():
 wa_orders = {}
 
 
-# ---- the only alert rule: three nudges, then silence ----------------------
-# An order that is still undecided gets one line at five, ten and fifteen
-# minutes, and nothing after that. One line, never the whole card, and it stops
+# ---- the only alert rule: one nudge a minute, for the first half hour ---
+# An order that is still undecided gets one line a minute, from the first
+# minute to the thirtieth, then silence. One line, never the whole card, and
 # the moment he decides. Nothing is sent outside opening hours.
-NUDGE_AT_MINUTES = (5, 10, 15)
+NUDGE_AT_MINUTES = tuple(range(1, 31))
 
 pending_orders = {}
 pending_lock = threading.Lock()
