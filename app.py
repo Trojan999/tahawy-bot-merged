@@ -315,6 +315,9 @@ def _pack_orders():
                     "k": str(rec.get("key", ""))[:24],
                     "pa": int(rec.get("paid_at") or 0),
                     "lt": int(rec.get("late") or 0),
+                    # The card's message id, so a nudge can still be a reply to
+                    # the order after a restart instead of a loose message.
+                    "m": int(card_msg_of(k) or 0),
                 }
             return out
     except Exception as e:
@@ -326,6 +329,10 @@ def _unpack_orders(packed):
     try:
         with orders_lock:
             for oid, val in packed.items():
+                if isinstance(val, dict) and val.get("m"):
+                    # Restored before the skip below: the card id is useful even
+                    # when the order record is already in memory.
+                    remember_card_msg(oid, val.get("m"))
                 if oid in orders:
                     continue
                 if isinstance(val, dict):
@@ -4407,6 +4414,7 @@ def startup_panel_cleanup():
     # A deploy must not silence the alerts on an order that is still waiting.
     try:
         resume_pending_orders()
+        rlog("order cards on record for the nudges:", len(card_msgs))
     except Exception as e:
         rlog("pending nudge resume crashed:", repr(e)[:200])
     try:
