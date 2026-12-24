@@ -2006,12 +2006,11 @@ def take_refund_photo(file_id):
     return job
 
 
-def send_waiting_list():
-    """The waiting count as a button: who is waiting, oldest first, his turn on top."""
+def waiting_text():
+    """Who is waiting, oldest first, his turn on top - the same on both channels."""
     q = pending_queue()
     if not q:
-        bot.send_message(ADMIN, "مفيش طلبات في الانتظار ✅")
-        return
+        return "مفيش طلبات في الانتظار ✅"
     out = ["📋 الطلبات اللي في الانتظار (" + str(len(q)) + ") — الأقدم الأول:"]
     for i, oid in enumerate(q, 1):
         with orders_lock:
@@ -2025,7 +2024,67 @@ def send_waiting_list():
             waited = " — مستني " + order_wait_text(time.time() - p["since"])
         turn = "  👈 اللي عليه الدور" if i == 1 else ""
         out.append(str(i) + ". " + str(oid) + " — " + str(pkg) + waited + turn)
-    bot.send_message(ADMIN, "\n".join(out)[:4096])
+    return "\n".join(out)[:4096]
+
+
+def send_waiting_list():
+    """The waiting count as a button: who is waiting, oldest first, his turn on top."""
+    bot.send_message(ADMIN, waiting_text())
+
+
+# His own WhatsApp number is the shop, not a customer. Two words there give him
+# the numbers the Telegram panel already shows, in the chat he has open.
+OWNER_WA = re.sub(r"\D", "", os.environ.get("WA_OWNER_NUMBER", "201210111960") or "")
+OWNER_ORDERS_WORDS = ("الطلبات", "طلبات", "الاوردرات", "أوردرات", "الحالة", "حالة")
+OWNER_WAIT_WORDS = ("الانتظار", "انتظار", "قائمة الانتظار", "المستني")
+TELEGRAM_BOT_LINK = "https://t.me/tahawy_store_bot"
+
+
+def orders_summary_text():
+    """The orders count and the last few, for the admin reading on WhatsApp."""
+    with orders_lock:
+        recs = {k: dict(v) for k, v in orders.items()}
+    q = pending_queue()
+    shipped = [k for k, v in recs.items() if v.get("status") == "ok"]
+    rejected = [k for k, v in recs.items() if v.get("status") == "no"]
+    lines = [
+        "📊 حالة الطلبات",
+        "📋 في الانتظار: " + str(len(q)),
+        "✅ اتشحن: " + str(len(shipped)),
+        "❌ اترفض: " + str(len(rejected)),
+        "🗂️ الطلبات المعروفة دلوقتي: " + str(len(recs)),
+    ]
+    tail = list(recs)[-6:]
+    if tail:
+        lines.append("")
+        lines.append("آخر الطلبات:")
+        for k in reversed(tail):
+            r = recs[k]
+            st = {"ok": "اتشحن ✅", "no": "اترفض ❌"}.get(r.get("status"), "في الانتظار ⏳")
+            lines.append(str(k) + " — " + str(r.get("pkg") or "-") + " — "
+                         + str(r.get("amount") or "-") + " جنيه — " + st)
+    lines += [
+        "",
+        "اكتب «الانتظار» تشوف قائمة الانتظار بالتفصيل.",
+        "اللوحة الكاملة والأزرار على تيليجرام: " + TELEGRAM_BOT_LINK,
+    ]
+    return "\n".join(lines)
+
+
+def owner_wa_command(wa_id, text):
+    """Only his own number, and only these two words: the customer flow is untouched."""
+    if not OWNER_WA or is_tg(wa_id):
+        return False
+    if re.sub(r"\D", "", str(wa_id)) != OWNER_WA:
+        return False
+    word = (text or "").strip()
+    if word in OWNER_WAIT_WORDS:
+        send_text(wa_id, waiting_text())
+        return True
+    if word in OWNER_ORDERS_WORDS:
+        send_text(wa_id, orders_summary_text())
+        return True
+    return False
 
 
 def queue_wait_button(markup):
@@ -2364,7 +2423,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-24 unreadable panel = temporary order ids"
+BUILD_MARKER = "2026-12-24 owner order summary on WhatsApp"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -3514,6 +3573,8 @@ def finish_order(wa_id, s, sender, name=""):
 
 
 def handle_text(wa_id, text, name=""):
+    if owner_wa_command(wa_id, text):
+        return
     t = digits(text or "").strip()
     low = t.lower()
     s = get_session(wa_id, name)
