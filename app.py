@@ -1978,6 +1978,53 @@ def card_msg_of(order_id):
     with card_msgs_lock:
         return card_msgs.get(str(order_id))
 
+# What the last nudges did. A nudge that could not be a reply is written here
+# and to the service log, so it is never a silent failure again.
+nudge_log = []
+nudge_log_lock = threading.Lock()
+
+
+def note_nudge(order_id, outcome, mid=None, err=""):
+    entry = {"t": time.strftime("%H:%M:%S"), "order": str(order_id),
+             "outcome": outcome, "mid": mid, "err": str(err)[:160]}
+    with nudge_log_lock:
+        nudge_log.append(entry)
+        while len(nudge_log) > 60:
+            nudge_log.pop(0)
+    try:
+        rlog("nudge", str(order_id), outcome, mid if mid else "-", str(err)[:120])
+    except Exception:
+        print("nudge", order_id, outcome, mid, str(err)[:120], flush=True)
+
+
+def post_order_card(order_id):
+    """Post the order's card again, so a nudge has something to reply to.
+
+    After a restart the card id is normally carried on the panel, but an order
+    that predates that (or a card deleted by the chat cleanup) leaves the nudge
+    with nothing to point at. Re-posting the card costs one message and gives
+    the nudge a target he can tap.
+    """
+    with wa_cards_lock:
+        card = dict(wa_cards.get(str(order_id)) or {})
+    if not card.get("text"):
+        with orders_lock:
+            rec = dict(orders.get(order_id) or {})
+        if not rec:
+            return False
+        channel = "تيليجرام" if is_tg(str(rec.get("key") or "")) else "واتساب"
+        card = {"text": ("\U0001f195 طلب جديد (" + channel + ")\n"
+                         "\U0001f194 رقم الطلب: " + str(order_id) + "\n"
+                         "\U0001f3ae الباقة: " + str(rec.get("pkg") or "-") + "\n"
+                         "\U0001f4b0 السعر: " + str(rec.get("amount") or "-") + " جنيه\n"
+                         "\U0001f522 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
+                         "\U0001f4f1 الرقم اللي حوّل منه: " + str(rec.get("wa") or "-")),
+                "proof": None, "ptype": "image/jpeg",
+                "wa_id": str(rec.get("key") or "")}
+    notify_admin(card["text"], card.get("proof"), card.get("ptype") or "image/jpeg",
+                 order_id=order_id, wa_id=card.get("wa_id"), register=False)
+    return bool(card_msg_of(order_id))
+
 
 def remember_card(order_id, text, proof=None, ptype="image/jpeg", wa_id=None):
     with wa_cards_lock:
@@ -2273,23 +2320,38 @@ def send_queue_nudge(order_id, rec, minutes):
     last = minutes >= NUDGE_AT_MINUTES[-1]
     text = nudge_text(order_id, pkg, minutes, last)
     # A reply to the order's own card: tapping the nudge jumps back to that
-    # message. If the card is gone (deleted by the chat cleanup, or an order
-    # that was open before this reply was in place) the nudge still goes out,
-    # just without the link - a nudge that does nothing is worse than none.
+    # message. If the card id is unknown (an order restored from an older
+    # panel, or a card deleted by the chat cleanup) the card is posted again
+    # first, so the nudge still has something to point at. Every outcome is
+    # logged: a nudge that could not carry the link must never be silent.
     sent = False
     mid = card_msg_of(order_id)
+    if not mid:
+        try:
+            if post_order_card(order_id):
+                mid = card_msg_of(order_id)
+                note_nudge(order_id, "card reposted", mid)
+            else:
+                note_nudge(order_id, "no card to reply to", None)
+        except Exception as e:
+            note_nudge(order_id, "repost failed", None, repr(e))
     if mid:
         try:
-            bot.send_message(ADMIN, text, reply_to_message_id=mid,
-                             allow_sending_without_reply=True)
+            res = bot.send_message(ADMIN, text, reply_to_message_id=mid,
+                                   allow_sending_without_reply=True)
             sent = True
+            # Telegram answers with reply_to_message only when the quote was
+            # really attached; without it the message went out plain.
+            quoted = getattr(res, "reply_to_message", None) is not None
+            note_nudge(order_id, "reply" if quoted else "reply NOT attached", mid)
         except Exception as e:
-            print("queue nudge reply failed", mask_text(e, 120))
+            note_nudge(order_id, "reply failed", mid, repr(e))
     if not sent:
         try:
             bot.send_message(ADMIN, text)
+            note_nudge(order_id, "plain", None)
         except Exception as e:
-            print("queue nudge failed", mask_text(e, 120))
+            note_nudge(order_id, "send failed", None, repr(e))
     if last and not rec.get("refund_sent"):
         # The last nudge is the moment the shop admits it cannot deliver: the
         # customer is told once that the money is going back, and the order
@@ -4414,6 +4476,10 @@ def startup_panel_cleanup():
     # A deploy must not silence the alerts on an order that is still waiting.
     try:
         resume_pending_orders()
+        with pending_lock:
+            rlog("nudge list at boot:", {k: {"sent": v.get("sent"),
+                                             "card": card_msg_of(k)}
+                                         for k, v in pending_orders.items()})
         rlog("order cards on record for the nudges:", len(card_msgs))
     except Exception as e:
         rlog("pending nudge resume crashed:", repr(e)[:200])
