@@ -375,6 +375,12 @@ def record_order(order_id, pkg="", pubg="", wa_id="", amount=None):
 # so it survives deploys and spin-downs, and only its id rides in the panel.
 CUSTOMERS_MAX = 300
 CUSTOMERS_OFFER_DAYS = 180
+# Where the customer directory file is kept, if anywhere. Empty means it is not
+# written out at all: the list lives only in this process, and after a restart a
+# returning customer is simply asked for his id again. A private channel or group
+# id here keeps the memory across restarts without leaving a file in the admin
+# chat, which is the chat his customers' orders already land in.
+CUSTOMERS_CHAT = str(os.environ.get("CUSTOMERS_CHAT") or "").strip()
 # Kill switch for the returning-customer offers: set WA_OFFER_LAST=0 in the
 # environment and every customer is asked to type, exactly as before.
 WA_OFFER_LAST = os.environ.get("WA_OFFER_LAST", "1").strip().lower() not in ("0", "false", "no")
@@ -426,9 +432,13 @@ def customers_save():
     except Exception as e:
         log("customers encode failed", repr(e)[:100])
         return False
+    if not CUSTOMERS_CHAT:
+        # No archive chat set: keep the list in memory only. Nothing is posted,
+        # so no file appears in front of him.
+        return True
     old_msg = customers_doc.get("msg_id")
     try:
-        msg = _call_with_timeout(bot.send_document, ADMIN, ("customers.json", raw),
+        msg = _call_with_timeout(bot.send_document, CUSTOMERS_CHAT, ("customers.json", raw),
                                  disable_notification=True)
     except Exception as e:
         log("customers save failed", repr(e)[:120])
@@ -445,7 +455,7 @@ def customers_save():
         log("customers pointer not saved", repr(e)[:100])
     if old_msg and old_msg != customers_doc.get("msg_id"):
         try:
-            bot.delete_message(ADMIN, old_msg)
+            bot.delete_message(CUSTOMERS_CHAT, old_msg)
         except Exception:
             pass
     log("customers saved:", len(customers))
@@ -473,6 +483,31 @@ def customers_load():
     except Exception as e:
         log("customers load failed", repr(e)[:120])
         return False
+
+
+def customers_cleanup_old():
+    """Delete the directory file this bot used to leave in the admin chat.
+
+    Runs after the list has been read back into memory, so removing the file
+    cannot lose anything. The pointer is cleared and the panel is rewritten in
+    place, so the next restart does not look for it again.
+    """
+    mid = customers_doc.get("msg_id")
+    if not mid:
+        return False
+    try:
+        bot.delete_message(ADMIN, mid)
+        log("customers file removed from the admin chat")
+    except Exception as e:
+        log("customers file delete failed", repr(e)[:120])
+        return False
+    customers_doc["msg_id"] = None
+    customers_doc["file_id"] = None
+    try:
+        save_state_now()
+    except Exception as e:
+        log("customers pointer clear failed", repr(e)[:100])
+    return True
 
 
 def customers_remember(wa_id, pid=None, sender=None):
@@ -4191,6 +4226,10 @@ def startup_panel_cleanup():
             customers_load()
         except Exception as e:
             rlog("customer memory load crashed:", repr(e)[:160])
+        try:
+            customers_cleanup_old()
+        except Exception as e:
+            rlog("customer file cleanup crashed:", repr(e)[:160])
     elif status == "no_pin":
         rlog("startup state recovery: no pinned panel yet - running on defaults, nothing was overwritten")
     elif status == "no_state_line":
