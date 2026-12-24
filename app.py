@@ -1385,6 +1385,16 @@ def all_cb(c):
             except Exception:
                 pass
             return
+        if len(parts) == 2 and parts[1] == "waiting":
+            if uid != ADMIN:
+                return
+            send_waiting_list()
+            return
+        if len(parts) == 3 and parts[1] == "refund":
+            if uid != ADMIN:
+                return
+            begin_refund(parts[2])
+            return
         if uid != ADMIN:
             # A partner may only act on an order he took himself.
             cur = claim_of(parts[2]) if len(parts) >= 3 else None
@@ -1679,6 +1689,12 @@ def txt_h(m):
 @bot.message_handler(content_types=['photo'])
 def ph_h(m):
     uid = m.from_user.id
+    if uid == ADMIN:
+        with refund_lock:
+            pending_refund = ADMIN in refund_wait
+        if pending_refund:
+            take_refund_photo(m.photo[-1].file_id)
+            return
     if TG_ENGINE and uid != ADMIN:
         return tg_engine_update(m.chat.id, "image", m.photo[-1].file_id,
                                 m.from_user.first_name or "", m.caption or "")
@@ -1913,6 +1929,82 @@ def forget_card(order_id):
         wa_cards.pop(str(order_id), None)
 
 
+# ---- refunds and the waiting list ----------------------------------------
+# Two things on the card need a state of their own: a refund the admin started
+# (the screenshot he is about to send) and the list of orders still waiting.
+refund_wait = {}
+refund_lock = threading.Lock()
+
+
+def begin_refund(order_id):
+    """Remember which order the next screenshot from the admin belongs to."""
+    with orders_lock:
+        rec = dict(orders.get(order_id) or {})
+    info = wa_orders.get(order_id) or {}
+    wa_id = info.get("wa_id") or rec.get("wa_id")
+    if not wa_id:
+        bot.send_message(ADMIN, "⚠️ مش لاقي قناة العميل للطلب " + str(order_id) + " — ابعتهوله بإيدك.")
+        return False
+    with refund_lock:
+        refund_wait[ADMIN] = {"order_id": str(order_id), "wa_id": wa_id, "ts": time.time()}
+    bot.send_message(
+        ADMIN,
+        "💸 استرداد الطلب " + str(order_id) + "\n"
+        "ابعت صورة التحويل هنا دلوقتي، وهتوصل للعميل على نفس القناة اللي جاله منها الطلب.",
+    )
+    return True
+
+
+def take_refund_photo(file_id):
+    """Deliver the screenshot to the customer and clear the waiting state."""
+    with refund_lock:
+        job = refund_wait.pop(ADMIN, None)
+    if not job:
+        return None
+    wa_id = job.get("wa_id")
+    line = "✅ تم استرداد المبلغ وبعتناهولك. صورة التحويل تحت 👇"
+    ok = send_refund_proof(wa_id, file_id, line) if wa_id else False
+    if ok:
+        bot.send_message(ADMIN, "✅ صورة الاسترداد وصلت للعميل — الطلب " + str(job.get("order_id")))
+    else:
+        bot.send_message(ADMIN, "⚠️ الصورة مش راضية توصل للعميل — ابعتهاله بإيدك.")
+    return job
+
+
+def send_waiting_list():
+    """The waiting count as a button: who is waiting, oldest first, his turn on top."""
+    q = pending_queue()
+    if not q:
+        bot.send_message(ADMIN, "مفيش طلبات في الانتظار ✅")
+        return
+    out = ["📋 الطلبات اللي في الانتظار (" + str(len(q)) + ") — الأقدم الأول:"]
+    for i, oid in enumerate(q, 1):
+        with orders_lock:
+            rec = dict(orders.get(oid) or {})
+        info = wa_orders.get(oid) or {}
+        pkg = info.get("pkg") or rec.get("pkg") or "-"
+        with pending_lock:
+            p = dict(pending_orders.get(oid) or {})
+        waited = ""
+        if p.get("since"):
+            waited = " — مستني " + order_wait_text(time.time() - p["since"])
+        turn = "  👈 اللي عليه الدور" if i == 1 else ""
+        out.append(str(i) + ". " + str(oid) + " — " + str(pkg) + waited + turn)
+    bot.send_message(ADMIN, "\n".join(out)[:4096])
+
+
+def queue_wait_button(markup):
+    """The waiting count rides on the card as a button, not as a line of text."""
+    try:
+        q = pending_queue()
+    except Exception:
+        q = []
+    if len(q) > 1 and markup is not None:
+        markup.add(types.InlineKeyboardButton("📋 في الانتظار: " + str(len(q)),
+                                              callback_data="wa:waiting"))
+    return markup
+
+
 def pending_queue():
     """Order ids still waiting for a decision, oldest first."""
     try:
@@ -1959,7 +2051,7 @@ def repost_next_order(acted_id):
     for line in body.split("\n"):
         if line.startswith("\U0001f4cb في الانتظار"):
             body = body.replace("\n" + line, "")
-    body = "\U0001f501 اللي عليه الدور دلوقتي: " + str(nxt) + "\n\n" + body + queue_line()
+    body = "\U0001f501 اللي عليه الدور دلوقتي: " + str(nxt) + "\n\n" + body
     notify_admin(body, card.get("proof"), card.get("ptype") or "image/jpeg",
                  order_id=nxt, wa_id=card.get("wa_id"), register=False)
     return True
@@ -1989,6 +2081,10 @@ def order_wait_text(sec):
     return f"{m // 60} ساعة و {m % 60} دقيقة"
 
 
+REFUND_PENDING_TEXT = ("طلبك لسه معلق عندنا، وجاري استرداد أموالك. "
+                       "ابعتلنا رقم المحفظة اللي تحب نبعتلك المبلغ عليه.")
+
+
 def nudge_text(order_id, pkg, minutes, last=False):
     body = ("⏰ الطلب " + str(order_id) + " مستني قرارك من " + str(minutes)
             + (" دقايق" if minutes < 11 else " دقيقة") + " — 🎮 " + str(pkg))
@@ -2007,6 +2103,17 @@ def send_queue_nudge(order_id, rec, minutes):
         bot.send_message(ADMIN, nudge_text(order_id, pkg, minutes, last))
     except Exception as e:
         print("queue nudge failed", mask_text(e, 120))
+    if last and not rec.get("refund_sent"):
+        # The last nudge is the moment the shop admits it cannot deliver: the
+        # customer is told once that the money is going back, and the order
+        # stays open for the wallet number he sends.
+        rec["refund_sent"] = True
+        wa_id = rec.get("wa_id")
+        if wa_id:
+            try:
+                send_text(wa_id, REFUND_PENDING_TEXT)
+            except Exception as e:
+                print("refund msg failed", mask_text(e, 120))
 
 
 def tick_reminders(now=None):
@@ -2549,6 +2656,58 @@ def graph_post(payload):
     return r
 
 
+def wa_upload_image(data, mime="image/jpeg"):
+    """Upload one image to WhatsApp and return its media id."""
+    try:
+        r = requests.post(
+            f"{GRAPH}/{WA_PHONE_ID}/media",
+            headers={"Authorization": f"Bearer {WA_TOKEN}"},
+            files={"file": ("refund.jpg", data, mime)},
+            data={"messaging_product": "whatsapp", "type": mime},
+            timeout=30,
+        )
+        if r.status_code >= 300:
+            log("media upload failed", r.status_code, r.text[:300])
+            return None
+        return (r.json() or {}).get("id")
+    except Exception as e:
+        log("media upload error", mask_text(e, 200))
+        return None
+
+
+def send_refund_proof(wa_id, file_id, line):
+    """Send the transfer screenshot to the customer on the channel the order
+    came from. A screenshot that cannot go out must not lose the message."""
+    if is_tg(wa_id):
+        cid = tg_chat_id(wa_id)
+        if cid is not None:
+            try:
+                bot.send_photo(cid, file_id, caption=line[:1024])
+                return True
+            except Exception as e:
+                print("refund photo failed", mask_text(e, 120))
+        return bool(send_text(wa_id, line))
+    mid = None
+    try:
+        f = bot.get_file(file_id)
+        mid = wa_upload_image(bot.download_file(f.file_path), "image/jpeg")
+    except Exception as e:
+        log("refund photo download failed", mask_text(e, 200))
+    if mid:
+        r = graph_post({
+            "messaging_product": "whatsapp",
+            "to": wa_id,
+            "type": "image",
+            "image": {"id": mid, "caption": line[:1024]},
+        })
+        try:
+            if r is not None and r.status_code < 300:
+                return True
+        except Exception:
+            pass
+    return bool(send_text(wa_id, line))
+
+
 def send_text(wa_id, body):
     if is_tg(wa_id):
         cid = tg_chat_id(wa_id)
@@ -2796,8 +2955,7 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
                 types.InlineKeyboardButton("✅ نعم تم الشحن", callback_data=f"wa:ok:{order_id}:{wa_id}"),
                 types.InlineKeyboardButton("❌ رفض", callback_data=f"wa:no:{order_id}:{wa_id}"),
             )
-        if register:
-            text = text + queue_line()
+        markup = queue_wait_button(markup)
         sent = None
         if photo:
             try:
