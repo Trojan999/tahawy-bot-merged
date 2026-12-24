@@ -2191,6 +2191,49 @@ def clear_pending_order(order_id):
         pending_orders.pop(order_id, None)
 
 
+def resume_pending_orders(now=None):
+    """Put the orders that were open at boot back on the nudge list.
+
+    The nudge list lives in memory only, so a deploy used to silence the alerts
+    on every order that was already waiting - the one failure that costs a
+    customer. How many nudges an order has had is derived from the order's own
+    clock (paid_at), so a restart resumes the countdown where it stopped instead
+    of firing the whole series at once. An order past the last nudge mark is left
+    alone: the shop has already been told thirty times.
+    """
+    now = time.time() if now is None else now
+    with orders_lock:
+        snapshot = {k: dict(v) for k, v in orders.items()
+                    if v.get("status") not in ("ok", "no")}
+    resumed = 0
+    for order_id, rec in snapshot.items():
+        with pending_lock:
+            if order_id in pending_orders:
+                continue
+        paid_at = int(rec.get("paid_at") or 0)
+        # No clock on the record: start the countdown now rather than guess, so
+        # a restored order can never fire a burst.
+        since = paid_at if paid_at > 0 else int(now)
+        if since > now:
+            since = int(now)
+        waited = now - since
+        passed = 0
+        for minutes in NUDGE_AT_MINUTES:
+            if waited >= minutes * 60:
+                passed += 1
+            else:
+                break
+        if passed >= len(NUDGE_AT_MINUTES):
+            continue
+        with pending_lock:
+            pending_orders[order_id] = {"wa_id": str(rec.get("key") or ""),
+                                        "since": since, "last": now,
+                                        "sent": passed, "done": False}
+        resumed += 1
+    rlog("pending nudges resumed:", resumed, "of", len(snapshot), "open order(s)")
+    return resumed
+
+
 def order_wait_text(sec):
     sec = max(0, int(sec))
     m = sec // 60
@@ -4361,6 +4404,11 @@ def startup_panel_cleanup():
         counter_boot(status)
     except Exception as e:
         rlog("order counter boot crashed:", repr(e)[:160])
+    # A deploy must not silence the alerts on an order that is still waiting.
+    try:
+        resume_pending_orders()
+    except Exception as e:
+        rlog("pending nudge resume crashed:", repr(e)[:200])
     try:
         cleanup_panels()
         rlog("startup panel cleanup done")
