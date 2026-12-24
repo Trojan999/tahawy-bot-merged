@@ -1948,6 +1948,28 @@ def claim_order(order_id, uid, name):
         rec["who_id"] = str(uid)
     return True
 WA_CARDS_MAX = 8
+# The message id of each order's card in the admin chat. The one-line nudges are
+# sent as replies to it, so tapping a nudge jumps straight back to the order it
+# is about instead of leaving him to scroll the chat.
+card_msgs = {}
+card_msgs_lock = threading.Lock()
+CARD_MSGS_MAX = 40
+
+
+def remember_card_msg(order_id, mid):
+    try:
+        mid = int(mid)
+    except (TypeError, ValueError):
+        return
+    with card_msgs_lock:
+        card_msgs[str(order_id)] = mid
+        while len(card_msgs) > CARD_MSGS_MAX:
+            card_msgs.pop(next(iter(card_msgs)), None)
+
+
+def card_msg_of(order_id):
+    with card_msgs_lock:
+        return card_msgs.get(str(order_id))
 
 
 def remember_card(order_id, text, proof=None, ptype="image/jpeg", wa_id=None):
@@ -2199,10 +2221,25 @@ def send_queue_nudge(order_id, rec, minutes):
         stored = dict(orders.get(order_id) or {})
     pkg = info.get("pkg") or stored.get("pkg") or "-"
     last = minutes >= NUDGE_AT_MINUTES[-1]
-    try:
-        bot.send_message(ADMIN, nudge_text(order_id, pkg, minutes, last))
-    except Exception as e:
-        print("queue nudge failed", mask_text(e, 120))
+    text = nudge_text(order_id, pkg, minutes, last)
+    # A reply to the order's own card: tapping the nudge jumps back to that
+    # message. If the card is gone (deleted by the chat cleanup, or an order
+    # that was open before this reply was in place) the nudge still goes out,
+    # just without the link - a nudge that does nothing is worse than none.
+    sent = False
+    mid = card_msg_of(order_id)
+    if mid:
+        try:
+            bot.send_message(ADMIN, text, reply_to_message_id=mid,
+                             allow_sending_without_reply=True)
+            sent = True
+        except Exception as e:
+            print("queue nudge reply failed", mask_text(e, 120))
+    if not sent:
+        try:
+            bot.send_message(ADMIN, text)
+        except Exception as e:
+            print("queue nudge failed", mask_text(e, 120))
     if last and not rec.get("refund_sent"):
         # The last nudge is the moment the shop admits it cannot deliver: the
         # customer is told once that the money is going back, and the order
@@ -3069,6 +3106,10 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
         if sent is not None and getattr(sent, "message_id", None):
             state["admin_order_ids"].append(sent.message_id)
             save_order_ids()
+            if order_id:
+                # The nudge replies to this message, so it has to be the card
+                # that is on screen now: a re-posted card moves the target.
+                remember_card_msg(order_id, sent.message_id)
         if order_id and wa_id and register:
             register_pending_order(order_id, wa_id)
     except Exception as e:
