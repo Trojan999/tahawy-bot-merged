@@ -2672,7 +2672,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-24 telegram support route, nudge replies, resume, card ids"
+BUILD_MARKER = "2026-12-25 support desk on the second number"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -4352,6 +4352,8 @@ def health():
         "commit": (os.environ.get("RENDER_GIT_COMMIT") or "").strip()[:12],
         "late_guarantee": bool(LATE_GUARANTEE),
         "signature_enforced": bool(WA_APP_SECRET),
+        "support": bool(SUP_TOKEN and SUP_PHONE_ID),
+        "support_secret": bool(SUP_APP_SECRET),
         "bot_enabled": state.get("bot_enabled"),
         "auto_mode": state.get("auto_mode"),
         "recovery": RECOVERY_STATUS,
@@ -4613,6 +4615,527 @@ if os.environ.get("WA_QUIET_ALERT", "1").strip().lower() not in ("0", "false", "
 
 if LATE_GUARANTEE:
     threading.Thread(target=late_loop, daemon=True).start()
+
+# ---------------------------------------------------------------- support desk
+# A second WhatsApp number, on its own Meta app, for complaints, suggestions
+# and order questions. It runs inside this same process so it costs nothing
+# new, and it is kept apart from the shop: its own app secret, its own token,
+# its own webhook path and its own session state. Nothing here can create an
+# order or move one - it only reads the shop's records and writes to the admin
+# chat.
+#
+# Its number is a Meta test number, so it reaches only the few numbers on that
+# app's recipient list. That is the point: it is the support line, not a sales
+# line, and it can never answer a customer on the shop's own number.
+
+SUP_TOKEN = os.environ.get("SUPPORT_WA_TOKEN", "").strip()
+SUP_PHONE_ID = os.environ.get("SUPPORT_PHONE_ID", "").strip()
+SUP_VERIFY_TOKEN = os.environ.get("SUPPORT_VERIFY_TOKEN", "").strip()
+SUP_APP_SECRET = os.environ.get("SUPPORT_APP_SECRET", "").strip()
+SUP_TEXT_MAX = 1500
+import urllib.error
+
+sup_state = {}
+sup_lock = threading.Lock()
+sup_seen = []
+sup_seen_lock = threading.Lock()
+sup_seq = {"n": 0}
+sup_seq_lock = threading.Lock()
+SUP_IDLE = ("menu", "done")
+
+
+def sup_on():
+    return bool(SUP_TOKEN and SUP_PHONE_ID)
+
+
+def sup_graph(payload):
+    r = requests.post(
+        f"{GRAPH}/{SUP_PHONE_ID}/messages",
+        headers={"Authorization": f"Bearer {SUP_TOKEN}", "Content-Type": "application/json"},
+        json=payload,
+        timeout=20,
+    )
+    if r.status_code >= 300:
+        log("support send failed", r.status_code, r.text[:300])
+    return r
+
+
+def sup_text(to, body):
+    return sup_graph({
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "text",
+        "text": {"body": body[:4096], "preview_url": False},
+    })
+
+
+def sup_buttons(to, body, buttons):
+    """Three quick replies, the only way in. Falls back to plain text so a
+    refused interactive message never leaves the customer without an answer."""
+    r = sup_graph({
+        "messaging_product": "whatsapp",
+        "to": to,
+        "type": "interactive",
+        "interactive": {
+            "type": "button",
+            "body": {"text": body[:1024]},
+            "action": {"buttons": [
+                {"type": "reply", "reply": {"id": i, "title": t[:20]}}
+                for i, t in buttons[:3]
+            ]},
+        },
+    })
+    if getattr(r, "status_code", 200) >= 300:
+        sup_text(to, body)
+    return r
+
+
+def sup_media(media_id):
+    """(bytes, content_type) for an inbound image on the support number."""
+    try:
+        r = requests.get(f"{GRAPH}/{media_id}",
+                         headers={"Authorization": f"Bearer {SUP_TOKEN}"}, timeout=20)
+        if r.status_code >= 300:
+            log("support media lookup failed", r.status_code)
+            return None, None
+        url = (r.json() or {}).get("url")
+        if not url:
+            return None, None
+        r2 = requests.get(url, headers={"Authorization": f"Bearer {SUP_TOKEN}"}, timeout=60)
+        if r2.status_code >= 300:
+            log("support media download failed", r2.status_code)
+            return None, None
+        return r2.content, r2.headers.get("Content-Type", "image/jpeg")
+    except Exception as e:
+        log("support media error", mask_text(e, 120))
+        return None, None
+
+
+def sup_ref():
+    """A reference the customer can quote back. Date and minute make a repeat
+    after a restart impossible, so the counter only has to be unique per minute."""
+    with sup_seq_lock:
+        sup_seq["n"] = (sup_seq["n"] + 1) % 100
+        n = sup_seq["n"]
+    return "SUP-" + now_cairo().strftime("%d%m-%H%M") + "-%02d" % n
+
+
+def sup_clock():
+    return now_cairo().strftime("%I:%M %p").replace("AM", "ص").replace("PM", "م")
+
+
+def sup_closed_line():
+    """One line to open the reply with when the shop is shut. The message is
+    still taken and still reaches the admin chat - the line only tells the
+    customer when a human will look at it."""
+    try:
+        closed, reason, left, prayer = get_closure_status()
+    except Exception as e:
+        log("support closure check failed", repr(e)[:120])
+        return None
+    if not closed:
+        return None
+    if reason == "night":
+        return "🌙 إحنا قافلين دلوقتي، وبنفتح الساعة ٩ الصبح."
+    if reason == "prayer":
+        return "🕌 إحنا في وقت صلاة، وراجعين بعد شوية."
+    return "⏳ إحنا مشغولين دلوقتي وراجعين بعد شوية."
+
+
+def sup_admin(text, photo=None):
+    """Post one card into the admin chat, the same chat the orders land in."""
+    sent = None
+    if photo:
+        try:
+            sent = bot.send_photo(ADMIN, photo, caption=text[:1024])
+        except Exception as e:
+            log("support card photo failed", mask_text(e, 120))
+    if sent is None:
+        try:
+            sent = bot.send_message(ADMIN, text[:4096])
+        except Exception as e:
+            log("support card failed", mask_text(e, 160))
+    return sent
+
+
+SUP_WELCOME = ("أهلاً بيك في دعم TAHAWY STORE 🛟\n\nاختار تحب تعمل إيه:")
+SUP_BUTTONS = [("sup:complaint", "🛟 شكوى"),
+               ("sup:suggest", "💡 اقتراح"),
+               ("sup:order", "📦 استفسار أوردر")]
+
+
+def sup_menu(wa_id, lead=""):
+    s = sup_session(wa_id)
+    s["step"] = "menu"
+    body = (lead + "\n\n" if lead else "") + SUP_WELCOME
+    sup_buttons(wa_id, body, SUP_BUTTONS)
+
+
+def sup_session(wa_id):
+    with sup_lock:
+        s = sup_state.get(wa_id)
+        if s is None:
+            s = {"step": "menu"}
+            sup_state[wa_id] = s
+        s["ts"] = int(time.time())
+        return s
+
+
+# The shop's own statuses, in the words a customer understands.
+SUP_SITE_STATES = {
+    "delivered": "تم الشحن ✅",
+    "completed": "تم الشحن ✅",
+    "done": "تم الشحن ✅",
+    "cancelled": "الطلب مرفوض ❌",
+    "canceled": "الطلب مرفوض ❌",
+    "rejected": "الطلب مرفوض ❌",
+    "refused": "الطلب مرفوض ❌",
+    "pending": "تحت المراجعة ⏳",
+    "new": "تحت المراجعة ⏳",
+    "open": "تحت المراجعة ⏳",
+    "paid": "تحت المراجعة ⏳",
+    "processing": "قيد التنفيذ ⏳",
+    "in_progress": "قيد التنفيذ ⏳",
+}
+
+
+def sup_state_word(raw):
+    return SUP_SITE_STATES.get(str(raw or "").strip().lower(), "")
+
+
+def sup_order_card(code, rec):
+    """The reply for one order record. Reads only what the record has."""
+    lines = ["🧾 أوردر " + code]
+    st = sup_state_word(rec.get("status") or rec.get("state"))
+    if st:
+        lines.append("الحالة: " + st)
+    elif rec.get("status") or rec.get("state"):
+        lines.append("الحالة: " + str(rec.get("status") or rec.get("state")))
+    pkg = rec.get("pkg") or rec.get("package") or rec.get("product") or ""
+    if pkg:
+        lines.append("الباقة: " + str(pkg))
+    amt = rec.get("amount") or rec.get("price") or ""
+    if amt:
+        lines.append("المبلغ: " + str(amt))
+    return "\n".join(lines)
+
+
+def sup_site_order(code):
+    """The shop's record for a TH- code. True with a card, False when the shop
+    says there is no such order, None when the shop could not be asked."""
+    if not ORDER_API:
+        return None, ""
+    tries = [(ORDER_API + "/api/admin/orders/" + code, {"x-admin-token": ORDER_TOKEN}),
+             (ORDER_API + "/api/orders/" + code, {})]
+    for url, hdrs in tries:
+        try:
+            req = urllib.request.Request(url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=12) as r:
+                j = json.loads(r.read().decode())
+            rec = j.get("order") if isinstance(j.get("order"), dict) else j
+            return True, sup_order_card(code, rec if isinstance(rec, dict) else {})
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return False, ""
+            continue
+        except Exception as e:
+            log("support order lookup failed", mask_text(e, 120))
+            continue
+    return None, ""
+
+
+def sup_bot_order(code):
+    with orders_lock:
+        rec = orders.get(code)
+        return dict(rec) if rec else None
+
+
+def sup_lookup(code):
+    """(found, reply) for whatever code the customer typed."""
+    code = (code or "").strip().upper().replace(" ", "")
+    if not code:
+        return False, ""
+    if code.startswith("TH-") or (code.startswith("TH") and any(ch.isdigit() for ch in code)):
+        ok, card = sup_site_order(code)
+        if ok is True:
+            return True, card
+        if ok is False:
+            return False, ""
+        return None, ""
+    rec = sup_bot_order(code)
+    if rec:
+        return True, sup_order_card(code, rec)
+    # A customer may type the number with the WA- prefix the cards use.
+    if code.startswith("WA-"):
+        rec = sup_bot_order(code[3:])
+        if rec:
+            return True, sup_order_card(code[3:], rec)
+    return False, ""
+
+
+def sup_ask_complaint(wa_id, s, lead=""):
+    s["step"] = "c_order"
+    s["closed"] = sup_closed_line()
+    body = (lead + "\n\n" if lead else "")
+    if s.get("closed"):
+        body += s["closed"] + "\n\n"
+    body += "تمام، هنحل المشكلة 🛟\n\nابعتلي رقم الأوردر (زي TH-1234 أو 1001):"
+    sup_text(wa_id, body)
+
+
+def sup_ask_suggest(wa_id, s):
+    s["step"] = "s_text"
+    s["closed"] = sup_closed_line()
+    body = ""
+    if s.get("closed"):
+        body += s["closed"] + "\n\n"
+    body += "تمام، بنسمعك 💡\n\nاكتب اقتراحك في رسالة واحدة:"
+    sup_text(wa_id, body)
+
+
+def sup_ask_order(wa_id, s):
+    s["step"] = "o_code"
+    s["closed"] = sup_closed_line()
+    body = ""
+    if s.get("closed"):
+        body += s["closed"] + "\n\n"
+    body += "ابعتلي رقم الأوردر وهقولك حالته (زي TH-1234 أو 1001):"
+    sup_text(wa_id, body)
+
+
+def sup_finish_complaint(wa_id, s, desc, photo=None):
+    ref = sup_ref()
+    card = [
+        "🛟 شكوى جديدة (واتساب الدعم)",
+        "🔖 المرجع: " + ref,
+        "📱 العميل: " + str(wa_id),
+        "👤 الاسم: " + str(s.get("name") or "-"),
+        "🧾 الأوردر: " + str(s.get("order_code") or "-"),
+        "🎮 ID اللاعب: " + str(s.get("pubg") or "-"),
+        "🕒 " + sup_clock(),
+    ]
+    if s.get("closed"):
+        card.append("⏰ وصلت والشغل مقفول — تتشاف أول ما نفتح")
+    card.append("")
+    card.append("📝 المشكلة:")
+    card.append(desc[:1200])
+    sup_admin("\n".join(card), photo=photo)
+    s["step"] = "menu"
+    lead = ""
+    if s.get("closed"):
+        lead = s["closed"] + "\n"
+    lead += "اتسجلت شكوتك ✅\nرقم المرجع: " + ref + "\nهنراجعها ونرد عليك."
+    sup_buttons(wa_id, lead, SUP_BUTTONS)
+
+
+def sup_finish_suggest(wa_id, s, text):
+    ref = sup_ref()
+    card = [
+        "💡 اقتراح جديد (واتساب الدعم)",
+        "🔖 المرجع: " + ref,
+        "📱 العميل: " + str(wa_id),
+        "👤 الاسم: " + str(s.get("name") or "-"),
+        "🕒 " + sup_clock(),
+    ]
+    if s.get("closed"):
+        card.append("⏰ وصل والشغل مقفول — يتشاف أول ما نفتح")
+    card.append("")
+    card.append("📝 الاقتراح:")
+    card.append(text[:1200])
+    sup_admin("\n".join(card))
+    s["step"] = "menu"
+    lead = ""
+    if s.get("closed"):
+        lead = s["closed"] + "\n"
+    lead += "شكرًا ليك 🙏\nاقتراحك وصلنا ورقمه " + ref + "."
+    sup_buttons(wa_id, lead, SUP_BUTTONS)
+
+
+def sup_handle_text(wa_id, raw, name=""):
+    text = (raw or "").strip()
+    s = sup_session(wa_id)
+    if name and not s.get("name"):
+        s["name"] = name
+    low = digits(text).lower().replace(" ", "")
+
+    if low in ("قائمة", "القائمة", "منيو", "menu", "start", "ابدأ", "ابدا", "/start", "0",
+               "رجوع", "الرجوع"):
+        sup_menu(wa_id)
+        return
+    if low in ("شكوى", "شكوه", "عنديشكوى", "شكوي"):
+        sup_ask_complaint(wa_id, s)
+        return
+    if low in ("اقتراح", "اقترح", "عندياقتراح"):
+        sup_ask_suggest(wa_id, s)
+        return
+    if low in ("استفسار", "استفسارعنأوردر", "استفسارعنطلب", "حالةأوردر", "حالةطلب"):
+        sup_ask_order(wa_id, s)
+        return
+
+    step = s.get("step") or "menu"
+
+    if step == "c_order":
+        code = text.upper().replace(" ", "")
+        if len(code) < 3:
+            sup_text(wa_id, "رقم الأوردر قصير أوي 🙏\nابعتلي رقم الأوردر زي ما هو (زي TH-1234 أو 1001):")
+            return
+        s["order_code"] = code
+        s["step"] = "c_pid"
+        sup_text(wa_id, "تمام ✅\nدلوقتي اكتب الـ ID بتاعك في ببجي:")
+        return
+
+    if step == "c_pid":
+        pid = digits(text).replace(" ", "")
+        if not pid.isdigit() or not (6 <= len(pid) <= 15):
+            sup_text(wa_id, "الـ ID أرقام بس (من 6 لـ 15 رقم).\nاكتبه تاني 👇")
+            return
+        s["pubg"] = pid
+        s["step"] = "c_desc"
+        sup_text(wa_id, "آخر حاجة: اكتبلي المشكلة بالتفصيل، أو ابعت صورة 📸")
+        return
+
+    if step == "c_desc":
+        if len(text) < 2:
+            sup_text(wa_id, "اكتبلي المشكلة في كام كلمة كفاية 🙏")
+            return
+        sup_finish_complaint(wa_id, s, text)
+        return
+
+    if step == "s_text":
+        if len(text) < 2:
+            sup_text(wa_id, "اكتب اقتراحك في كام كلمة 🙏")
+            return
+        sup_finish_suggest(wa_id, s, text)
+        return
+
+    if step == "o_code":
+        code = text.upper().replace(" ", "")
+        found, reply = sup_lookup(code)
+        if found is True:
+            s["step"] = "menu"
+            lead = ""
+            if s.get("closed"):
+                lead = s["closed"] + "\n\n"
+            sup_buttons(wa_id, lead + reply, SUP_BUTTONS)
+            return
+        if found is False:
+            s["step"] = "menu"
+            sup_buttons(wa_id, "مش لاقي أوردر بالرقم ده 🤔\nراجع الرقم تاني أو اختار:",
+                        SUP_BUTTONS)
+            return
+        s["step"] = "menu"
+        sup_text(wa_id, "مش عارف أوصل لحالة الأوردر دلوقتي 🙏\nجرّب تاني بعد شوية، أو اكتب شكوتك وهنراجعها.")
+        return
+
+    # anything else: the menu, with the shut-shop line when it applies
+    sup_menu(wa_id, lead=sup_closed_line() or "")
+
+
+def sup_handle_image(wa_id, media_id, mime, name=""):
+    s = sup_session(wa_id)
+    if name and not s.get("name"):
+        s["name"] = name
+    if (s.get("step") or "") != "c_desc":
+        sup_menu(wa_id, lead="وصلت الصورة ✅")
+        return
+    data, ctype = sup_media(media_id)
+    if not data:
+        sup_text(wa_id, "مش عارف أستلم الصورة 🙏\nاكتب المشكلة بالكتابة وأنا هسجلها.")
+        return
+    sup_finish_complaint(wa_id, s, "(صورة من العميل)", photo=data)
+
+
+def sup_handle(msg):
+    wa_id = (msg.get("from") or "").strip()
+    if not wa_id:
+        return
+    name = ((msg.get("profile") or {}).get("name") or "").strip()
+    mtype = msg.get("type")
+    if mtype == "text":
+        sup_handle_text(wa_id, (msg.get("text") or {}).get("body", ""), name)
+        return
+    if mtype == "image":
+        img = msg.get("image") or {}
+        sup_handle_image(wa_id, img.get("id"), img.get("mime_type"), name)
+        return
+    if mtype == "interactive":
+        inter = msg.get("interactive") or {}
+        rid = ((inter.get("button_reply") or {}).get("id")
+               or (inter.get("list_reply") or {}).get("id") or "")
+        s = sup_session(wa_id)
+        if name and not s.get("name"):
+            s["name"] = name
+        if rid == "sup:complaint":
+            sup_ask_complaint(wa_id, s)
+            return
+        if rid == "sup:suggest":
+            sup_ask_suggest(wa_id, s)
+            return
+        if rid == "sup:order":
+            sup_ask_order(wa_id, s)
+            return
+        sup_menu(wa_id)
+        return
+    if mtype == "button":
+        sup_handle_text(wa_id, (msg.get("button") or {}).get("text", ""), name)
+        return
+    sup_text(wa_id, "محتاج رد مكتوب أو صورة 🙏")
+
+
+def sup_process(payload):
+    for entry in payload.get("entry") or []:
+        for change in entry.get("changes") or []:
+            value = change.get("value") or {}
+            for msg in value.get("messages") or []:
+                mid = msg.get("id")
+                with sup_seen_lock:
+                    if mid and mid in sup_seen:
+                        continue
+                    if mid:
+                        sup_seen.append(mid)
+                        if len(sup_seen) > 300:
+                            del sup_seen[:150]
+                try:
+                    sup_handle(msg)
+                except Exception as e:
+                    log("support handler error", mask((msg.get("from") or "")),
+                        type(e).__name__, mask_text(e, 160))
+                    traceback.print_exc()
+                    try:
+                        sup_text((msg.get("from") or "").strip(),
+                                 "حصلت مشكلة مؤقتة عندنا 🙏\nابعت رسالتك تاني")
+                    except Exception:
+                        pass
+
+
+@app.get("/webhook-support")
+def sup_verify():
+    args = request.args
+    if SUP_VERIFY_TOKEN and args.get("hub.mode") == "subscribe" \
+            and args.get("hub.verify_token") == SUP_VERIFY_TOKEN:
+        return args.get("hub.challenge", ""), 200
+    return "forbidden", 403
+
+
+@app.post("/webhook-support")
+def sup_webhook():
+    raw = request.get_data()
+    if not SUP_APP_SECRET:
+        log("REJECTED support webhook: SUPPORT_APP_SECRET is not set")
+        return "app secret not configured", 403
+    header = request.headers.get("X-Hub-Signature-256", "")
+    expected = "sha256=" + hmac.new(SUP_APP_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+    if not header or not hmac.compare_digest(expected, header):
+        log("REJECTED support webhook: bad or missing signature")
+        return "forbidden", 403
+    payload = request.get_json(force=True, silent=True) or {}
+    threading.Thread(target=sup_process, args=(payload,), daemon=True).start()
+    return "ok", 200
+
+
+log("support desk:", "on" if sup_on() else "off (no token/number)",
+    "| secret:", "set" if SUP_APP_SECRET else "MISSING")
+
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
