@@ -1908,6 +1908,14 @@ WA_CASH = [
     ("325UC", 280),
     ("660UC", 570),
     ("1800UC", 1425),
+    ("3970UC", 2880),
+    ("8340UC", 5760),
+    ("16680UC", 11520),
+    ("25020UC", 17280),
+    ("33360UC", 23040),
+    ("41700UC", 28800),
+    ("50040UC", 34560),
+    ("83400UC", 57600),
 ]
 
 # Pass and premium products. Same order flow as UC - player id only, no
@@ -1918,6 +1926,7 @@ PASS_PRODUCTS = [
     ("RP100", "رويال باس LV1-100", 620),
     ("ELITE", "إيليت بلس (Elite Pass Plus)", 1500),
     ("PRIME", "بريميوم / PRIME", 55),
+    ("PRIME_PLUS", "بريميوم بلس / PRIME PLUS", 470),
 ]
 
 # What the customer reads for each product key, and what it costs.
@@ -1940,7 +1949,7 @@ CATEGORIES = [
 CATEGORY_ITEMS = {
     "uc": [k for k, _ in WA_CASH],
     "rp": ["RP50", "RP100", "ELITE"],
-    "prem": ["PRIME"],
+    "prem": ["PRIME", "PRIME_PLUS"],
 }
 CATEGORY_TITLE = dict(CATEGORIES)
 BACK_LABEL = "\U0001F3E0 \u0627\u0644\u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629"
@@ -3129,7 +3138,9 @@ def support_intro(wa_id, name=""):
 
 # The package-button face Telegram has always had, one emoji per package.
 TG_PKG_EMOJI = {"30UC": "🎮", "60UC": "🎮", "325UC": "🔥", "660UC": "💎", "1800UC": "👑",
-               "RP50": "🎟️", "RP100": "🎟️", "ELITE": "🎟️", "PRIME": "💠"}
+               "3970UC": "💎", "8340UC": "👑", "16680UC": "👑", "25020UC": "👑",
+               "33360UC": "👑", "41700UC": "👑", "50040UC": "👑", "83400UC": "👑",
+               "RP50": "🎟️", "RP100": "🎟️", "ELITE": "🎟️", "PRIME": "💠", "PRIME_PLUS": "💠"}
 
 
 def tg_category_markup():
