@@ -785,6 +785,33 @@ def load_state_from_panel():
 load_bot_state()
 
 
+LAST_FACE = {"line": None}
+
+
+def panel_face_loop():
+    """Keep the pinned line true after a window ends by itself.
+
+    Maintenance, the night close, the prayer pause and the 9am open all end on
+    their own, and nothing used to redraw the panel when they did: the line kept
+    saying "صيانة" after the shop was already serving customers again, which
+    reads as an outage he cannot see the end of.
+    """
+    tick = threading.Event()
+    while True:
+        tick.wait(60)
+        try:
+            line = panel_face_line()
+            if LAST_FACE["line"] is None:
+                LAST_FACE["line"] = line
+                continue
+            if line != LAST_FACE["line"]:
+                if save_state_now():
+                    LAST_FACE["line"] = line
+                    rlog("panel line refreshed:", line)
+        except Exception as e:
+            print("panel line loop error", mask_text(e))
+
+
 def state_saver():
     while True:
         time.sleep(15)
@@ -1158,6 +1185,10 @@ def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت", visible
             print("old panel delete failed", mid, mask_text(e, 120))
     state["panel_ids"] = [msg.message_id]
     state["panel_msg_id"] = msg.message_id
+    try:
+        LAST_FACE["line"] = panel_face_line()
+    except Exception:
+        pass
     save_panel_ids()
     # One line per redraw, flushed: the panel is the state of record, so a
     # redraw must be visible from outside the admin chat.
@@ -1878,8 +1909,25 @@ def send_admin(uid):
     d["step"] = "wait"
     send_admin_panel("لوحة تحكم البوت")
 
+LAST_TG_UPDATE = {"ts": 0}
+
+
+def note_tg_update(updates):
+    """Stamp every update Telegram hands over.
+
+    /health reads the age of this stamp. "The polling thread exists" and
+    "updates are arriving" are different facts: a poll that died quietly still
+    looks like a running thread, and the shop would go deaf with a green light.
+    """
+    LAST_TG_UPDATE["ts"] = time.time()
+
+
 def run_bot():
     register_commands()
+    try:
+        bot.set_update_listener(note_tg_update)
+    except Exception as e:
+        print("update listener not set", repr(e)[:120])
     while True:
         try:
             bot.infinity_polling()
@@ -2732,7 +2780,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-25 support desk on the second number"
+BUILD_MARKER = "2026-12-26 durable proof photo, payment wording, live panel line"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -4475,6 +4523,14 @@ def tesseract_langs():
         return []
 
 
+def _safe_face_line():
+    """The pinned line, or a note that it could not be worked out."""
+    try:
+        return panel_face_line()
+    except Exception as e:
+        return "unavailable: " + repr(e)[:60]
+
+
 @app.get("/health")
 def health():
     return {
@@ -4501,6 +4557,16 @@ def health():
         "support_secret": bool(SUP_APP_SECRET),
         "bot_enabled": state.get("bot_enabled"),
         "auto_mode": state.get("auto_mode"),
+        # Seconds since Telegram last delivered anything. None until the first
+        # update of this process. A number that keeps climbing while the shop
+        # is open means the bot has gone deaf, whatever the thread says.
+        "last_update_age_s": (int(time.time() - LAST_TG_UPDATE["ts"])
+                              if LAST_TG_UPDATE.get("ts") else None),
+        # What the pinned line says right now, and when maintenance ends: the
+        # shop being closed is a fact about the clock, not about the process.
+        "panel_line": _safe_face_line(),
+        "maintenance_until": (state["maintenance_until"].isoformat()
+                              if state.get("maintenance_until") else None),
         "recovery": RECOVERY_STATUS,
     }
 
@@ -4753,6 +4819,7 @@ def startup_panel_cleanup():
 threading.Thread(target=startup_panel_cleanup, daemon=True).start()
 
 if os.environ.get("WA_REMINDERS", "1").strip().lower() not in ("0", "false", "no"):
+    threading.Thread(target=panel_face_loop, daemon=True).start()
     threading.Thread(target=reminder_loop, daemon=True).start()
 
 if os.environ.get("WA_QUIET_ALERT", "1").strip().lower() not in ("0", "false", "no"):
