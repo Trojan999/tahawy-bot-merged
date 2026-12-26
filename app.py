@@ -992,8 +992,11 @@ def admin_panel_markup():
     # 1) the store's announcement: one long line, a row of its own
     m.add(types.InlineKeyboardButton(panel_face_line(), callback_data="adm_status"))
     # 2) automatic mode: on the left, off on the right
-    m.add(types.InlineKeyboardButton("🟢 تفعيل الوضع اوتوماتيكي", callback_data="adm_auto_on"),
-          types.InlineKeyboardButton("🟣 إيقاف الوضع اوتوماتيكي", callback_data="adm_auto_off"))
+    # He put إيقاف on the left and تفعيل on the right. Telegram lays a row out
+    # in the order the buttons are added (checked on his own order card: the
+    # first button in the row is the one on the left), so إيقاف is added first.
+    m.add(types.InlineKeyboardButton("🟣 إيقاف وضع الاوتوماتيك", callback_data="adm_auto_off"),
+          types.InlineKeyboardButton("🟢 تفعيل وضع الاوتوماتيك", callback_data="adm_auto_on"))
     # 3) the bot's state on the left, stopping the bot on the right
     m.add(types.InlineKeyboardButton(bot_state_text(), callback_data="adm_bot_state"),
           types.InlineKeyboardButton("🔴 إيقاف وضع البوت", callback_data="adm_bot_off"))
@@ -1059,19 +1062,24 @@ PANEL_MAX = 3800  # Telegram's hard limit is 4096; leave room for the markup
 
 
 def panel_face_line():
-    """The one line a partner sees. Plain Arabic, the way he would say it."""
+    """The store's state in one line: «حالة المتجر:» and the state word.
+
+    Every state is written in the same shape - the label, then the state - so
+    the top row reads the same way whatever the shop is doing, and the coloured
+    dot still says it at a glance.
+    """
     closed, reason, left, prayer = get_closure_status()
     if not state["bot_enabled"]:
-        return "🔴 المتجر متوقف"
+        return "🔴 حالة المتجر: متوقف"
     if state["maintenance_until"] and now_cairo() < state["maintenance_until"]:
-        return "🔧 صيانة — باقي " + fmt_left(left)
+        return "🔧 حالة المتجر: صيانة — باقي " + fmt_left(left)
     if closed and reason == "prayer":
-        return "🕌 متوقف مؤقتًا للصلاة — باقي " + fmt_left(left)
+        return "🕌 حالة المتجر: متوقف للصلاة — باقي " + fmt_left(left)
     if closed and reason == "night":
-        return "🌙 المتجر مقفول — يفتح بعد " + fmt_left(left)
+        return "🌙 حالة المتجر: مقفول — يفتح بعد " + fmt_left(left)
     if not state["auto_mode"]:
-        return "🟣 المتجر شغال — يدوي"
-    return "🟢 المتجر شغال"
+        return "🟣 حالة المتجر: يعمل — يدوي"
+    return "🟢 حالة المتجر: يعمل"
 
 
 # The panel has to read as one plain line, but after a restart the pinned
