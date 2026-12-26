@@ -315,6 +315,12 @@ def _pack_orders():
                     "k": str(rec.get("key", ""))[:24],
                     "pa": int(rec.get("paid_at") or 0),
                     "lt": int(rec.get("late") or 0),
+                    # The proof photo's Telegram file id: the image itself is
+                    # never packed, but this is enough to send it again from the
+                    # file Telegram keeps. Only for orders still waiting - a
+                    # decided order needs no photo and the panel is a budget.
+                    "pf": (str(rec.get("proof_file") or "")[:220]
+                           if rec.get("status") not in ("ok", "no") else ""),
                     # The card's message id, so a nudge can still be a reply to
                     # the order after a restart instead of a loose message.
                     "m": int(card_msg_of(k) or 0),
@@ -347,6 +353,7 @@ def _unpack_orders(packed):
                         "key": val.get("k", ""),
                         "paid_at": int(val.get("pa") or 0),
                         "late": int(val.get("lt") or 0),
+                        "proof_file": str(val.get("pf") or ""),
                     }
                 else:
                     orders[oid] = {"status": val}
@@ -2063,6 +2070,70 @@ def note_nudge(order_id, outcome, mid=None, err=""):
         print("nudge", order_id, outcome, mid, str(err)[:120], flush=True)
 
 
+def order_card_markup(order_id, wa_id):
+    """The buttons a card carries: act on it, and see what is waiting."""
+    markup = None
+    if order_id and wa_id:
+        markup = types.InlineKeyboardMarkup()
+        markup.add(types.InlineKeyboardButton("🙋 استلمت", callback_data=f"wa:take:{order_id}"))
+        markup.add(
+            types.InlineKeyboardButton("✅ نعم تم الشحن", callback_data=f"wa:ok:{order_id}:{wa_id}"),
+            types.InlineKeyboardButton("❌ رفض", callback_data=f"wa:no:{order_id}:{wa_id}"),
+        )
+    return queue_wait_button(markup)
+
+
+def card_text_from_record(order_id, rec):
+    """The card rebuilt from the order record, for when the original is gone."""
+    channel = "تيليجرام" if is_tg(str(rec.get("key") or "")) else "واتساب"
+    return ("🆕 طلب جديد (" + channel + ")\n"
+            "🆔 رقم الطلب: " + str(order_id) + "\n"
+            "🎮 الباقة: " + str(rec.get("pkg") or "-") + "\n"
+            "💰 السعر: " + str(rec.get("amount") or "-") + " جنيه\n"
+            "🔢 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
+            "📱 الرقم اللي حوّل منه: " + str(rec.get("wa") or "-"))
+
+
+def repost_card(order_id, body, proof=None, ptype="image/jpeg", proof_file=None, wa_id=None):
+    """Put an order's card back at the bottom of the chat with its photo on it.
+
+    The card already in the chat is the only durable copy of the screenshot:
+    Telegram keeps the file, so the original is copied whenever it is still
+    there - the photo rides along, the caption becomes the line this call is
+    for, and the buttons come back. A card rebuilt from the order record has no
+    picture, so when nothing is left the card says the photo is missing rather
+    than going out looking complete.
+    """
+    markup = order_card_markup(order_id, wa_id)
+    mid = card_msg_of(order_id)
+    if mid:
+        try:
+            copied = bot.copy_message(ADMIN, ADMIN, int(mid), caption=body[:1024],
+                                      reply_markup=markup)
+            new_mid = getattr(copied, "message_id", None)
+            if new_mid:
+                remember_card_msg(order_id, new_mid)
+                if order_id:
+                    state["admin_order_ids"].append(new_mid)
+                    save_order_ids()
+                rlog("card reposted from the original", str(order_id), new_mid)
+                return True
+        except Exception as e:
+            rlog("card copy failed", str(order_id), mask_text(e, 140))
+    photo = proof or proof_file or None
+    if not photo:
+        body += "\n⚠️ صورة التحويل مش محفوظة — اطلبها من العميل"
+    sent = notify_admin(body, photo, ptype, order_id=order_id, wa_id=wa_id, register=False)
+    if photo and order_id:
+        got = _photo_file_id(sent)
+        if got:
+            with orders_lock:
+                rec2 = orders.get(order_id)
+                if rec2 is not None:
+                    rec2["proof_file"] = got
+    return True
+
+
 def post_order_card(order_id):
     """Post the order's card again, so a nudge has something to reply to.
 
@@ -2073,29 +2144,22 @@ def post_order_card(order_id):
     """
     with wa_cards_lock:
         card = dict(wa_cards.get(str(order_id)) or {})
-    if not card.get("text"):
-        with orders_lock:
-            rec = dict(orders.get(order_id) or {})
-        if not rec:
-            return False
-        channel = "تيليجرام" if is_tg(str(rec.get("key") or "")) else "واتساب"
-        card = {"text": ("\U0001f195 طلب جديد (" + channel + ")\n"
-                         "\U0001f194 رقم الطلب: " + str(order_id) + "\n"
-                         "\U0001f3ae الباقة: " + str(rec.get("pkg") or "-") + "\n"
-                         "\U0001f4b0 السعر: " + str(rec.get("amount") or "-") + " جنيه\n"
-                         "\U0001f522 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
-                         "\U0001f4f1 الرقم اللي حوّل منه: " + str(rec.get("wa") or "-")),
-                "proof": None, "ptype": "image/jpeg",
-                "wa_id": str(rec.get("key") or "")}
-    notify_admin(card["text"], card.get("proof"), card.get("ptype") or "image/jpeg",
-                 order_id=order_id, wa_id=card.get("wa_id"), register=False)
-    return bool(card_msg_of(order_id))
+    with orders_lock:
+        rec = dict(orders.get(order_id) or {})
+    if not card.get("text") and not rec:
+        return False
+    body = card.get("text") or card_text_from_record(order_id, rec)
+    wa_id = card.get("wa_id") or str(rec.get("key") or "")
+    return repost_card(order_id, body, card.get("proof"), card.get("ptype") or "image/jpeg",
+                       card.get("proof_file") or rec.get("proof_file"), wa_id)
 
 
-def remember_card(order_id, text, proof=None, ptype="image/jpeg", wa_id=None):
+def remember_card(order_id, text, proof=None, ptype="image/jpeg", wa_id=None,
+                  proof_file=None):
     with wa_cards_lock:
         wa_cards[str(order_id)] = {"text": text, "proof": proof, "ptype": ptype,
-                                   "wa_id": wa_id, "ts": time.time()}
+                                   "wa_id": wa_id, "proof_file": proof_file,
+                                   "ts": time.time()}
         while len(wa_cards) > WA_CARDS_MAX:
             oldest = min(wa_cards, key=lambda k: wa_cards[k].get("ts") or 0)
             wa_cards.pop(oldest, None)
@@ -2275,28 +2339,21 @@ def repost_next_order(acted_id):
         return False
     with wa_cards_lock:
         card = dict(wa_cards.get(str(nxt)) or {})
-    if not card:
-        # After a restart the full card is gone: rebuild the essentials from the
-        # order record rather than skipping the turn.
-        with orders_lock:
-            rec = dict(orders.get(nxt) or {})
-        if not rec:
-            return False
-        card = {"text": ("\U0001f195 طلب جديد (واتساب)\n"
-                         "\U0001f194 رقم الطلب: " + str(nxt) + "\n"
-                         "\U0001f3ae الباقة: " + str(rec.get("pkg") or "-") + "\n"
-                         "\U0001f4b0 السعر: " + str(rec.get("amount") or "-") + " جنيه\n"
-                         "\U0001f522 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
-                         "\U0001f4f1 الرقم اللي حوّل منه: " + str(rec.get("wa") or "-")),
-                "proof": None, "ptype": "image/jpeg", "wa_id": rec.get("wa_id")}
-    body = card["text"]
+    with orders_lock:
+        rec = dict(orders.get(nxt) or {})
+    if not card and not rec:
+        return False
+    # The contact the buttons need. It is the record's full key, not the
+    # masked line on the card - rebuilding with the masked one dropped the
+    # buttons, and an order he cannot act on is an order he scrolls past.
+    wa_id = card.get("wa_id") or str(rec.get("key") or "")
+    body = card.get("text") or card_text_from_record(nxt, rec)
     for line in body.split("\n"):
         if line.startswith("\U0001f4cb في الانتظار"):
             body = body.replace("\n" + line, "")
     body = "\U0001f501 اللي عليه الدور دلوقتي: " + str(nxt) + "\n\n" + body
-    notify_admin(body, card.get("proof"), card.get("ptype") or "image/jpeg",
-                 order_id=nxt, wa_id=card.get("wa_id"), register=False)
-    return True
+    return repost_card(nxt, body, card.get("proof"), card.get("ptype") or "image/jpeg",
+                       card.get("proof_file") or rec.get("proof_file"), wa_id)
 
 
 def register_pending_order(order_id, wa_id):
@@ -3286,6 +3343,53 @@ def get_media(media_id, key=""):
         return None, None
 
 
+def _photo_file_id(msg):
+    """The handle Telegram gives back for a photo it now keeps."""
+    try:
+        photos = getattr(msg, "photo", None)
+        if photos:
+            return getattr(photos[-1], "file_id", None)
+        doc = getattr(msg, "document", None)
+        if doc is not None:
+            return getattr(doc, "file_id", None)
+    except Exception:
+        return None
+    return None
+
+
+def _send_admin_photo(text, photo, photo_type="image/jpeg", markup=None, order_id=None):
+    """The proof photo, tried until one route lands, and logged either way.
+
+    Telegram keeps the file, so the message this returns is the durable copy of
+    the proof: its file id is what brings the photo back on a later card, after
+    a restart or after the chat cleanup. A failure here is never silent - the
+    caller puts "photo missing" on the card instead of sending it looking whole.
+    """
+    caption = text[:1024]
+    if isinstance(photo, (bytes, bytearray)):
+        data = bytes(photo)
+        tries = (
+            ("photo", lambda: bot.send_photo(ADMIN, data, caption=caption, reply_markup=markup)),
+            ("document", lambda: bot.send_document(ADMIN, ("proof.jpg", data),
+                                                   caption=caption, reply_markup=markup)),
+        )
+    else:
+        tries = (("photo-id", lambda: bot.send_photo(ADMIN, photo, caption=caption,
+                                                     reply_markup=markup)),)
+    for name, call in tries:
+        try:
+            msg = call()
+        except Exception as e:
+            rlog("proof photo failed", str(order_id or "-"), name, mask_text(e, 160))
+            continue
+        if msg is not None:
+            rlog("proof photo sent", str(order_id or "-"), name,
+                 getattr(msg, "message_id", "-"), (_photo_file_id(msg) or "")[:14])
+            return msg
+    rlog("PROOF PHOTO NOT SENT", str(order_id or "-"), "the card goes out as text")
+    return None
+
+
 def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id=None,
                  register=True):
     """Post the WhatsApp order into the admin chat the panel lives in."""
@@ -3303,12 +3407,14 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
         markup = queue_wait_button(markup)
         sent = None
         if photo:
-            try:
-                sent = bot.send_photo(ADMIN, photo, caption=text[:1024], reply_markup=markup)
-            except Exception as e:
-                print("wa order photo failed", mask_text(e))
+            sent = _send_admin_photo(text, photo, photo_type, markup, order_id)
         if sent is None:
-            sent = bot.send_message(ADMIN, text, reply_markup=markup)
+            body = text
+            if photo:
+                # A card that lost its photo must say so: a card that looks
+                # complete without it is how the shop ships an unverified order.
+                body += "\n⚠️ صورة التحويل مش مرفقة — اطلبها من العميل"
+            sent = bot.send_message(ADMIN, body, reply_markup=markup)
         # Record the message so the admin chat's own cleanup can delete the
         # oldest orders later - WhatsApp orders used to be invisible to it.
         if sent is not None and getattr(sent, "message_id", None):
@@ -3320,8 +3426,10 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
                 remember_card_msg(order_id, sent.message_id)
         if order_id and wa_id and register:
             register_pending_order(order_id, wa_id)
+        return sent
     except Exception as e:
         print("wa order notify failed", mask_text(e))
+        return None
 
 
 _issued_ids = set()
@@ -3723,6 +3831,21 @@ def ask_sender_confirm(wa_id, s, sender):
 def finish_order(wa_id, s, sender, name=""):
     """The one way an order is created. Nothing reaches this without the number
     it was transferred from having been confirmed."""
+    if not s.get("pkg") or not s.get("pubg"):
+        # A tap can land on a session with no package: an old "أيوه" left over after the
+        # conversation was cleared. This used to raise KeyError while the card
+        # was being built, so no card reached the shop at all and the customer
+        # waited for an order that did not exist.
+        rlog("finish_order with no package", mask(wa_id), str(s.get("step")))
+        try:
+            bot.send_message(ADMIN, "⚠️ محاولة طلب ناقصة من " + mask(wa_id)
+                             + " — مفيش باقة محفوظة، والعميل اتبعتله القائمة تاني.")
+        except Exception as e:
+            rlog("incomplete order notice failed", repr(e)[:120])
+        new_session(wa_id, name)
+        send_buttons(wa_id, "لازم نختار الباقة من الأول 🙏")
+        send_packages(wa_id)
+        return
     s["sender"] = sender
     s["step"] = "done"
     order_id = next_order_id()
@@ -3819,8 +3942,22 @@ def finish_order(wa_id, s, sender, name=""):
     if not COUNTER_TRUSTED:
         summary += "\n⚠️ العدّاد مش مقروء — الرقم مؤقت"
     remember_card(order_id, summary, proof, s.get("proof_type", "image/jpeg"), wa_id)
-    notify_admin(summary, proof, s.get("proof_type", "image/jpeg"),
-                 order_id=order_id, wa_id=wa_id)
+    sent = notify_admin(summary, proof, s.get("proof_type", "image/jpeg"),
+                        order_id=order_id, wa_id=wa_id)
+    # Keep the handle Telegram gave back for the photo. The bytes live only in
+    # this process, so without this a restart leaves the order with no picture
+    # to show - which is exactly how a card went out with no proof on it.
+    proof_file = _photo_file_id(sent)
+    if proof_file:
+        s["proof_file"] = proof_file
+        with orders_lock:
+            rec = orders.get(order_id)
+            if rec is not None:
+                rec["proof_file"] = proof_file
+        try:
+            save_state_now()
+        except Exception as e:
+            print("proof file save failed", repr(e)[:120])
     # No panel redraw here on purpose: a redraw would land under the order and
     # push it up the chat, which is how he misses one. The panel redraws when
     # he acts, or at the next order transition.
