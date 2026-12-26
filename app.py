@@ -1542,18 +1542,19 @@ def all_cb(c):
                 except Exception:
                     pass
                 return
-        if len(parts) >= 4:
-            action, order_id, wa_id = parts[1], parts[2], parts[3]
-            # A Telegram key contains a colon, so the button could not carry it.
-            wa_id = customer_key_for(order_id, wa_id)
+        if len(parts) >= 3 and parts[1] in ("ok", "no", "seen"):
+            action, order_id = parts[1], parts[2]
+            # Cards carry the order number only, so the press works whether or
+            # not the contact was known when the card was sent. Older cards
+            # still in the chat carry it in a fourth field, which is used as a
+            # fallback; the order record always wins.
+            wa_id = customer_key_for(order_id, parts[3] if len(parts) >= 4 else "")
             log("wa callback", action, order_id, mask(wa_id))
             if action == "seen":
                 clear_pending_order(order_id)
                 bot.send_message(ADMIN, f"👀 تمام — وقفت تنبيهات {order_id}. الطلب لسه مستني قرارك.")
-                try:
-                    bot.edit_message_reply_markup(ADMIN, c.message.message_id, reply_markup=None)
-                except Exception:
-                    pass
+                # Seen stops the nudges, not his control of the order: the card
+                # keeps its buttons so he can still ship or reject it.
                 return
             current = order_status(order_id)
             if current in ("ok", "no"):
@@ -2121,17 +2122,81 @@ def note_nudge(order_id, outcome, mid=None, err=""):
         print("nudge", order_id, outcome, mid, str(err)[:120], flush=True)
 
 
-def order_card_markup(order_id, wa_id):
-    """The buttons a card carries: act on it, and see what is waiting."""
-    markup = None
-    if order_id and wa_id:
-        markup = types.InlineKeyboardMarkup()
-        markup.add(types.InlineKeyboardButton("🙋 استلمت", callback_data=f"wa:take:{order_id}"))
-        markup.add(
-            types.InlineKeyboardButton("✅ نعم تم الشحن", callback_data=f"wa:ok:{order_id}:{wa_id}"),
-            types.InlineKeyboardButton("❌ رفض", callback_data=f"wa:no:{order_id}:{wa_id}"),
-        )
+def order_card_markup(order_id, wa_id=None):
+    """The buttons an order carries: act on it, stop its alerts, see the queue.
+
+    Built from the order number alone, never from the customer's contact. The
+    contact used to ride inside the button data, so any card sent while the bot
+    did not have that contact in memory - a card re-posted by a nudge, a card
+    rebuilt from the order record, a card re-posted after a restart - went out
+    with no buttons at all, and nothing in the log said so. The press now looks
+    the customer up from the order record (customer_key_for), so what the
+    process remembers can no longer take the buttons away.
+    """
+    if not order_id:
+        return queue_wait_button(None)
+    markup = types.InlineKeyboardMarkup()
+    markup.add(btn("🙋 استلمت", f"wa:take:{order_id}"))
+    markup.add(btn("✅ نعم تم الشحن", f"wa:ok:{order_id}"),
+               btn("❌ رفض", f"wa:no:{order_id}"))
+    markup.add(btn("👀 شفت — وقّف التنبيه", f"wa:seen:{order_id}"))
     return queue_wait_button(markup)
+
+
+def put_order_buttons(mid, markup, order_id=None):
+    """Put the keyboard on a message that is already in the chat."""
+    if not mid or markup is None:
+        return False
+    try:
+        bot.edit_message_reply_markup(ADMIN, int(mid), reply_markup=markup)
+        return True
+    except Exception as e:
+        rlog("ORDER BUTTONS NOT APPLIED", str(order_id or "-"), mid, mask_text(e, 140))
+        return False
+
+
+def order_buttons_check():
+    """The buttons proved from outside: built, present, and within Telegram's limits.
+
+    /health reads this. A deploy that drops the keyboard, or a button whose
+    callback data grows past Telegram's 64 bytes, shows up here instead of
+    being discovered on a real order he cannot act on.
+    """
+    try:
+        markup = order_card_markup("999999")
+    except Exception as e:
+        return "broken: " + repr(e)[:60]
+    if markup is None:
+        return "no keyboard"
+    data = [b.callback_data for row in markup.keyboard for b in row]
+    if not data:
+        return "no buttons"
+    if any((not d) or len(str(d).encode()) > 64 for d in data):
+        return "callback data over 64 bytes"
+    for need in ("wa:ok:", "wa:no:", "wa:seen:"):
+        if not any(str(d).startswith(need) for d in data):
+            return "missing " + need
+    return "ok"
+
+
+def ensure_order_buttons(msg, markup, order_id=None):
+    """Prove the keyboard landed, and put it back if it did not.
+
+    Telegram can take a send and still hand back a message with no keyboard (a
+    copy, an edit, a client that dropped it). The buttons are the only way he
+    ships or rejects an order, so "sent" is not the same as "actionable": the
+    message is checked and the keyboard applied when it is missing. A failure
+    here is written to the log, never swallowed.
+    """
+    if msg is None or markup is None:
+        return False
+    if getattr(msg, "reply_markup", None) is not None:
+        return True
+    mid = getattr(msg, "message_id", None)
+    ok = put_order_buttons(mid, markup, order_id)
+    if ok:
+        rlog("order buttons re-applied", str(order_id or "-"), mid)
+    return ok
 
 
 def card_text_from_record(order_id, rec):
@@ -2155,7 +2220,7 @@ def repost_card(order_id, body, proof=None, ptype="image/jpeg", proof_file=None,
     picture, so when nothing is left the card says the photo is missing rather
     than going out looking complete.
     """
-    markup = order_card_markup(order_id, wa_id)
+    markup = order_card_markup(order_id)
     mid = card_msg_of(order_id)
     if mid:
         try:
@@ -2163,6 +2228,10 @@ def repost_card(order_id, body, proof=None, ptype="image/jpeg", proof_file=None,
                                       reply_markup=markup)
             new_mid = getattr(copied, "message_id", None)
             if new_mid:
+                # A copy answers with an id only, so the keyboard cannot be
+                # read back: it is applied again, which is idempotent and is
+                # the only way to be sure the re-posted card is actionable.
+                put_order_buttons(new_mid, markup, order_id)
                 remember_card_msg(order_id, new_mid)
                 if order_id:
                     state["admin_order_ids"].append(new_mid)
@@ -2534,18 +2603,24 @@ def send_queue_nudge(order_id, rec, minutes):
     if mid:
         try:
             res = bot.send_message(ADMIN, text, reply_to_message_id=mid,
-                                   allow_sending_without_reply=True)
+                                   allow_sending_without_reply=True,
+                                   reply_markup=order_card_markup(order_id))
             sent = True
             # Telegram answers with reply_to_message only when the quote was
             # really attached; without it the message went out plain.
             quoted = getattr(res, "reply_to_message", None) is not None
             note_nudge(order_id, "reply" if quoted else "reply NOT attached", mid)
+            # The reminder is the message that reaches him when he is away from
+            # the chat, so it carries the same buttons as the card - and the
+            # keyboard is proved on it, not assumed.
+            ensure_order_buttons(res, order_card_markup(order_id), order_id)
         except Exception as e:
             note_nudge(order_id, "reply failed", mid, repr(e))
     if not sent:
         try:
-            bot.send_message(ADMIN, text)
+            res = bot.send_message(ADMIN, text, reply_markup=order_card_markup(order_id))
             note_nudge(order_id, "plain", None)
+            ensure_order_buttons(res, order_card_markup(order_id), order_id)
         except Exception as e:
             note_nudge(order_id, "send failed", None, repr(e))
     if last and not rec.get("refund_sent"):
@@ -3445,17 +3520,9 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
                  register=True):
     """Post the WhatsApp order into the admin chat the panel lives in."""
     try:
-        markup = None
-        if order_id and wa_id:
-            markup = types.InlineKeyboardMarkup()
-            markup.add(
-                types.InlineKeyboardButton("🙋 استلمت", callback_data=f"wa:take:{order_id}"),
-            )
-            markup.add(
-                types.InlineKeyboardButton("✅ نعم تم الشحن", callback_data=f"wa:ok:{order_id}:{wa_id}"),
-                types.InlineKeyboardButton("❌ رفض", callback_data=f"wa:no:{order_id}:{wa_id}"),
-            )
-        markup = queue_wait_button(markup)
+        # The same keyboard every other order message carries, built from the
+        # order number: a card must never go out without the buttons he acts on.
+        markup = order_card_markup(order_id)
         sent = None
         if photo:
             sent = _send_admin_photo(text, photo, photo_type, markup, order_id)
@@ -3466,6 +3533,7 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
                 # complete without it is how the shop ships an unverified order.
                 body += "\n⚠️ صورة التحويل مش مرفقة — اطلبها من العميل"
             sent = bot.send_message(ADMIN, body, reply_markup=markup)
+        ensure_order_buttons(sent, markup, order_id)
         # Record the message so the admin chat's own cleanup can delete the
         # oldest orders later - WhatsApp orders used to be invisible to it.
         if sent is not None and getattr(sent, "message_id", None):
@@ -4565,6 +4633,8 @@ def health():
         # What the pinned line says right now, and when maintenance ends: the
         # shop being closed is a fact about the clock, not about the process.
         "panel_line": _safe_face_line(),
+        # The buttons he ships and rejects with: proved here, not assumed.
+        "order_buttons": order_buttons_check(),
         "maintenance_until": (state["maintenance_until"].isoformat()
                               if state.get("maintenance_until") else None),
         "recovery": RECOVERY_STATUS,
