@@ -618,7 +618,8 @@ def offer_last_sender(wa_id, s):
     s["step"] = "offer_sender"
     send_buttons(
         wa_id,
-        "تمام ✅ وصل الاسكرين\n\n"
+        "وصلتنا الصورة ✅\n"
+        "بس لسه ما وصلناش تأكيد التحويل — الطلب هيتشحن بعد ما نتأكد.\n\n"
         "الرقم اللي حوّلت منو قبل كده:\n\n" + snd + "\n\n"
         "آخر مرة: " + _age_text(ts) + "\n\nهو نفسه؟",
         [("lastsnd_yes", "✅ أيوه"), ("lastsnd_no", "❌ لأ، هكتبه")],
@@ -1832,7 +1833,9 @@ def ph_h(m):
             send_admin(uid)
             return
         d["step"] = "sender"
-        bot.send_message(m.chat.id, "تمام ✅ وصل الاسكرين\nدلوقتي اكتب الرقم اللي حولت منو 📱")
+        bot.send_message(m.chat.id, "وصلتنا الصورة ✅\n"
+                                    "بس لسه ما وصلناش تأكيد التحويل — الطلب هيتشحن بعد ما نتأكد.\n"
+                                    "اكتب الرقم اللي حوّلت منو 📱")
         return
 
 def send_admin(uid):
@@ -3864,6 +3867,7 @@ def finish_order(wa_id, s, sender, name=""):
             wa_id,
             "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍\n"
             "🆔 رقم طلبك: " + str(order_id) + "\n"
+            "💳 الدفع: لم يتم إرسال الأموال لسه — بانتظار تأكيد التحويل\n"
             + "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى",
         )
     history_line = customer_history_line(wa_id)
@@ -3877,6 +3881,7 @@ def finish_order(wa_id, s, sender, name=""):
         contact_line = f"💬 رقم الواتساب: {wa_id}"
     summary = (
         head_line
+        + "💳 الدفع: لم يتم إرسال الأموال — العميل بعت صورة تحويل بس\n"
         + f"🆔 رقم الطلب: {order_id}\n"
         f"🎮 الباقة: {PRODUCT_LABEL.get(s['pkg'], s['pkg'])}\n"
         f"💰 السعر: {PRICE[s['pkg']]} جنيه\n"
@@ -3907,10 +3912,11 @@ def finish_order(wa_id, s, sender, name=""):
             if seen_amount is None:
                 summary += "\n⚠️ المبلغ غير مقروء من الاسكرين — راجع التحويل"
             elif price is not None and int(seen_amount) == int(price):
-                summary += "\n✅ المبلغ مطابق: " + str(seen_amount) + " جنيه"
+                summary += ("\n📷 الصورة بتقول " + str(seen_amount)
+                            + " جنيه — مطابق للطلب، ومش تأكيد دفع")
             else:
-                summary += ("\n⚠️ المبلغ غير مطابق — الاسكرين بيقول " + str(seen_amount)
-                            + " والطلب " + str(price) + " جنيه")
+                summary += ("\n⚠️ الصورة بتقول " + str(seen_amount)
+                            + " جنيه والطلب " + str(price) + " جنيه — راجع التحويل")
             seen_pkg = s.get("ocr_package")
             # A package that is not in the price list is a misread, and a
             # misread must stay silent rather than accuse the customer.
@@ -4129,15 +4135,17 @@ def handle_image(wa_id, media_id, mime, name=""):
     s["step"] = "sender"
     try:
         if offer_last_sender(wa_id, s):
-            send_admin_panel("📸 وصل إثبات تحويل واتساب — في انتظار تأكيد رقم المُحوِّل")
+            send_admin_panel("📸 وصلت صورة تحويل — الدفع لسه مش متأكد (مستني رقم المُحوِّل)")
             return
     except Exception as e:
         print("last sender offer failed", repr(e)[:120])
         s["step"] = "sender"
-    send_text(wa_id, "تمام ✅ وصل الاسكرين\nدلوقتي اكتب الرقم اللي حوّلت منو 📱")
+    send_text(wa_id, "وصلتنا الصورة ✅\n"
+                     "بس لسه ما وصلناش تأكيد التحويل — الطلب هيتشحن بعد ما نتأكد.\n"
+                     "اكتب الرقم اللي حوّلت منو 📱")
     # Redraw so this step reaches the panel, which is the only place a restart
     # can read it back from.
-    send_admin_panel("📸 وصل إثبات تحويل واتساب — في انتظار رقم المُحوِّل")
+    send_admin_panel("📸 وصلت صورة تحويل — الدفع لسه مش متأكد (مستني رقم المُحوِّل)")
 
 
 def wa_send_closed(wa_id):
