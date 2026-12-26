@@ -992,8 +992,8 @@ def admin_panel_markup():
     # 1) the store's announcement: one long line, a row of its own
     m.add(types.InlineKeyboardButton(panel_face_line(), callback_data="adm_status"))
     # 2) automatic mode: on the left, off on the right
-    m.add(types.InlineKeyboardButton("🟢 تفعيل الوضع الاوتوماتيكي", callback_data="adm_auto_on"),
-          types.InlineKeyboardButton("🟣 إيقاف الوضع الاوتوماتيكي", callback_data="adm_auto_off"))
+    m.add(types.InlineKeyboardButton("🟢 تفعيل الوضع اوتوماتيكي", callback_data="adm_auto_on"),
+          types.InlineKeyboardButton("🟣 إيقاف الوضع اوتوماتيكي", callback_data="adm_auto_off"))
     # 3) the bot's state on the left, stopping the bot on the right
     m.add(types.InlineKeyboardButton(bot_state_text(), callback_data="adm_bot_state"),
           types.InlineKeyboardButton("🔴 إيقاف وضع البوت", callback_data="adm_bot_off"))
