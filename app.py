@@ -995,12 +995,12 @@ def admin_panel_markup():
     # He put إيقاف on the left and تفعيل on the right. Telegram lays a row out
     # in the order the buttons are added (checked on his own order card: the
     # first button in the row is the one on the left), so إيقاف is added first.
-    m.add(types.InlineKeyboardButton("🟣 إيقاف وضع الاوتوماتيك", callback_data="adm_auto_off"),
-          types.InlineKeyboardButton("🟢 تفعيل وضع الاوتوماتيك", callback_data="adm_auto_on"))
+    m.add(types.InlineKeyboardButton("🟣 إيقاف الاوتوماتيك", callback_data="adm_auto_off"),
+          types.InlineKeyboardButton("🟢 تفعيل الاوتوماتيك", callback_data="adm_auto_on"))
     # 3) maintenance on a row of its own
-    m.add(types.InlineKeyboardButton("🟡 20 دقيقة صيانة", callback_data="adm_maintenance_20"))
+    m.add(types.InlineKeyboardButton("🟡 صيانة 20 دقيقة", callback_data="adm_maintenance_20"))
     # 4) stopping the bot: one button, on its own, at the very bottom
-    m.add(types.InlineKeyboardButton("🔴 إيقاف وضع البوت", callback_data="adm_bot_off"))
+    m.add(types.InlineKeyboardButton("🔴 إيقاف البوت", callback_data="adm_bot_off"))
     return m
 
 PANEL_LOCK = threading.RLock()
