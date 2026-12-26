@@ -997,13 +997,11 @@ def admin_panel_markup():
     # first button in the row is the one on the left), so إيقاف is added first.
     m.add(types.InlineKeyboardButton("🟣 إيقاف وضع الاوتوماتيك", callback_data="adm_auto_off"),
           types.InlineKeyboardButton("🟢 تفعيل وضع الاوتوماتيك", callback_data="adm_auto_on"))
-    # 3) the bot's state on the left, stopping the bot on the right
-    m.add(types.InlineKeyboardButton(bot_state_text(), callback_data="adm_bot_state"),
-          types.InlineKeyboardButton("🔴 إيقاف وضع البوت", callback_data="adm_bot_off"))
-    # 4) the same stop, on a row of its own, as he asked for it
+    # 3) maintenance on the left, the bot's state on the right
+    m.add(types.InlineKeyboardButton("🟡 20 دقيقة صيانة", callback_data="adm_maintenance_20"),
+          types.InlineKeyboardButton(bot_state_text(), callback_data="adm_bot_state"))
+    # 4) stopping the bot: one button, on its own, at the very bottom
     m.add(types.InlineKeyboardButton("🔴 إيقاف وضع البوت", callback_data="adm_bot_off"))
-    # 5) maintenance: not in his layout, kept because the shop uses it daily
-    m.add(types.InlineKeyboardButton("🟡 20 دقيقة صيانة", callback_data="adm_maintenance_20"))
     return m
 
 PANEL_LOCK = threading.RLock()
