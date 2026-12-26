@@ -997,9 +997,8 @@ def admin_panel_markup():
     # first button in the row is the one on the left), so إيقاف is added first.
     m.add(types.InlineKeyboardButton("🟣 إيقاف وضع الاوتوماتيك", callback_data="adm_auto_off"),
           types.InlineKeyboardButton("🟢 تفعيل وضع الاوتوماتيك", callback_data="adm_auto_on"))
-    # 3) maintenance on the left, the bot's state on the right
-    m.add(types.InlineKeyboardButton("🟡 20 دقيقة صيانة", callback_data="adm_maintenance_20"),
-          types.InlineKeyboardButton(bot_state_text(), callback_data="adm_bot_state"))
+    # 3) maintenance on a row of its own
+    m.add(types.InlineKeyboardButton("🟡 20 دقيقة صيانة", callback_data="adm_maintenance_20"))
     # 4) stopping the bot: one button, on its own, at the very bottom
     m.add(types.InlineKeyboardButton("🔴 إيقاف وضع البوت", callback_data="adm_bot_off"))
     return m
@@ -1491,17 +1490,26 @@ def all_cb(c):
             closed, reason, left, prayer = get_closure_status()
             if state["maintenance_until"] and now_cairo() < state["maintenance_until"]:
                 left2 = int((state["maintenance_until"] - now_cairo()).total_seconds())
-                send_admin_panel(f"🟡 الوضع الحالي: صيانة\n⏳ الوقت المتبقي للصيانة: {fmt_left(left2)}")
+                detail = "🟡 الوضع الحالي: صيانة\n⏳ الوقت المتبقي للصيانة: " + fmt_left(left2)
             elif closed and reason == "prayer":
-                send_admin_panel(f"🔴 الوضع الحالي: متوقف مؤقتًا - توقف صلاة {PRAYER_NAMES_AR.get(prayer, '')}\n⏳ باقي من وقت التوقف: {fmt_left(left)}")
+                detail = ("🔴 الوضع الحالي: متوقف مؤقتًا - توقف صلاة "
+                          + PRAYER_NAMES_AR.get(prayer, "") + "\n⏳ باقي من وقت التوقف: " + fmt_left(left))
             elif closed and reason == "night":
-                send_admin_panel(f"🔴 الوضع الحالي: متوقف مؤقتًا - خارج مواعيد العمل\n⏳ باقي على فتح المتجر: {fmt_left(left)}")
+                detail = "🔴 الوضع الحالي: متوقف مؤقتًا - خارج مواعيد العمل\n⏳ باقي على فتح المتجر: " + fmt_left(left)
             elif not state["bot_enabled"]:
-                send_admin_panel("🔴 الوضع الحالي: البوت متوقف نهائي")
+                detail = "🔴 الوضع الحالي: البوت متوقف نهائي"
             elif not state["auto_mode"]:
-                send_admin_panel("🟣 الوضع الحالي: يدوي - البوت شغال 24 ساعة ومفيش أي عطل")
+                detail = "🟣 الوضع الحالي: يدوي - البوت شغال 24 ساعة ومفيش أي عطل"
             else:
-                send_admin_panel("🟢 الوضع الحالي: تلقائي - البوت شغال ومفيش أي عطل ✅")
+                detail = "🟢 الوضع الحالي: تلقائي - البوت شغال ومفيش أي عطل ✅"
+            # The panel carries one status button now, so one tap answers both
+            # questions: what the shop is doing, and what the bot is doing. The
+            # bot line is the one the separate button used to show.
+            try:
+                bot.send_message(ADMIN, panel_face_line() + "\n" + bot_state_text() + "\n\n" + detail)
+            except Exception as e:
+                print("status detail send failed", mask_text(e, 120))
+            send_admin_panel("حالة المتجر")
             return
         if d == "adm_auto_on":
             state["auto_mode"] = True
