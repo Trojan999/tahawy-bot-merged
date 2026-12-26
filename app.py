@@ -959,32 +959,56 @@ def admin_status_line():
         return "🟣 حالة البوت: يدوي - يعمل 24 ساعة"
     return "🟢 حالة البوت: يعمل تلقائي"
 
+def bot_state_text():
+    """The bot's own state, the line that sits on the panel as a button."""
+    closed, reason, left, prayer = get_closure_status()
+    if state["maintenance_until"] and now_cairo() < state["maintenance_until"]:
+        left2 = int((state["maintenance_until"] - now_cairo()).total_seconds())
+        return f"⚪ الحالة والوقت المتبقي للصيانة: {fmt_left(left2)}"
+    if closed and reason == "prayer":
+        return f"⚪ باقي من توقف الصلاة: {fmt_left(left)}"
+    if closed and reason == "night":
+        return f"⚪ باقي على فتح المتجر: {fmt_left(left)}"
+    if not state["bot_enabled"]:
+        return "⚪ حالة البوت: متوقف نهائي"
+    if not state["auto_mode"]:
+        return "⚪ حالة البوت: يدوي - شغال 24 ساعة"
+    return "⚪ حالة البوت: شغال تلقائي"
+
+
 def admin_panel_markup():
+    """The panel's buttons, top to bottom, in the layout Sameh drew.
+
+    Telegram lays a keyboard row out in the order the buttons are added, so the
+    button he wants on the left is always added first: automatic mode on the
+    left and off on the right, then the bot's state on the left and stopping it
+    on the right. Every row is added exactly as he asked, including the second
+    «إيقاف وضع البوت» on a row of its own.
+    """
     m = types.InlineKeyboardMarkup()
     closed, reason, left, prayer = get_closure_status()
     if closed and reason == "prayer":
         m.add(types.InlineKeyboardButton("🔓 تخطي التوقف للصلاة", callback_data="adm_skip_prayer"))
-    m.add(types.InlineKeyboardButton("🟢 تفعيل الوضع الاوتوماتيكي", callback_data="adm_auto_on"))
-    m.add(types.InlineKeyboardButton("🟣 إيقاف الوضع الاوتوماتيكي", callback_data="adm_auto_off"))
+    # 1) the store's announcement: one long line, a row of its own
+    m.add(types.InlineKeyboardButton(panel_face_line(), callback_data="adm_status"))
+    # 2) automatic mode: on the left, off on the right
+    m.add(types.InlineKeyboardButton("🟢 تفعيل الوضع الاوتوماتيكي", callback_data="adm_auto_on"),
+          types.InlineKeyboardButton("🟣 إيقاف الوضع الاوتوماتيكي", callback_data="adm_auto_off"))
+    # 3) the bot's state on the left, stopping the bot on the right
+    m.add(types.InlineKeyboardButton(bot_state_text(), callback_data="adm_bot_state"),
+          types.InlineKeyboardButton("🔴 إيقاف وضع البوت", callback_data="adm_bot_off"))
+    # 4) the same stop, on a row of its own, as he asked for it
+    m.add(types.InlineKeyboardButton("🔴 إيقاف وضع البوت", callback_data="adm_bot_off"))
+    # 5) maintenance: not in his layout, kept because the shop uses it daily
     m.add(types.InlineKeyboardButton("🟡 20 دقيقة صيانة", callback_data="adm_maintenance_20"))
-    if state["maintenance_until"] and now_cairo() < state["maintenance_until"]:
-        left2 = int((state["maintenance_until"] - now_cairo()).total_seconds())
-        white_text = f"⚪ الحالة والوقت المتبقي للصيانة: {fmt_left(left2)}"
-    elif closed and reason == "prayer":
-        white_text = f"⚪ باقي من توقف الصلاة: {fmt_left(left)}"
-    elif closed and reason == "night":
-        white_text = f"⚪ باقي على فتح المتجر: {fmt_left(left)}"
-    elif not state["bot_enabled"]:
-        white_text = "⚪ حالة البوت: متوقف نهائي"
-    elif not state["auto_mode"]:
-        white_text = "⚪ حالة البوت: يدوي - شغال 24 ساعة"
-    else:
-        white_text = "⚪ حالة البوت: شغال تلقائي"
-    m.add(types.InlineKeyboardButton(white_text, callback_data="adm_maintenance_left"))
-    m.add(types.InlineKeyboardButton("🔴 إيقاف البوت نهائي", callback_data="adm_bot_off"))
     return m
 
 PANEL_LOCK = threading.RLock()
+
+# What the panel message says above its buttons. The store's announcement is a
+# button row of its own, so this is only a heading - and the place the state
+# carrier rides, which is what a restart reads the panel back from.
+PANEL_HEADER = "🎛 لوحة التحكم"
 
 
 def send_admin_panel(text_prefix="لوحة تحكم البوت"):
@@ -1107,8 +1131,10 @@ def min_state_payload():
 
 
 def _compose_panel(text_prefix, level):
-    # One line, exactly: the status a partner reads. Nothing else is visible.
-    return html.escape(panel_face_line(), quote=False) + carrier_encode(pack_state(state_payload(level)))
+    # The store's own announcement is the first row of buttons now, so printing
+    # it here as well would show it twice. What rides in the text is the header
+    # a partner reads and the state carrier nothing can see.
+    return html.escape(PANEL_HEADER, quote=False) + carrier_encode(pack_state(state_payload(level)))
 
 
 def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت", visible_state=False):
@@ -1116,7 +1142,7 @@ def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت", visible
     # one exists and is pinned, so a failed send can never leave none behind.
     old_ids = _panel_ids_snapshot()
     cleanup_panels()
-    face = html.escape(panel_face_line(), quote=False)
+    face = html.escape(PANEL_HEADER, quote=False)
     verify = True
     if visible_state:
         # Only if Telegram ever strips the invisible carrier: a plain, bounded
@@ -1455,7 +1481,7 @@ def all_cb(c):
             state["maintenance_until"] = now_cairo() + timedelta(minutes=20)
             send_admin_panel("تم تفعيل الصيانة لمدة 20 دقيقة.")
             return
-        if d == "adm_maintenance_left":
+        if d in ("adm_maintenance_left", "adm_status", "adm_bot_state"):
             closed, reason, left, prayer = get_closure_status()
             if state["maintenance_until"] and now_cairo() < state["maintenance_until"]:
                 left2 = int((state["maintenance_until"] - now_cairo()).total_seconds())
