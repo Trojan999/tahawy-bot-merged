@@ -2921,6 +2921,27 @@ def _site_orders_have_newer(rows, ts):
     return newest > float(ts or 0)
 
 
+_QUIET_SITE_PROBE = {"at": 0.0, "value": None}
+
+
+def quiet_site_probe(now=None):
+    """/health: whether the site's orders can really be read right now.
+
+    True  - the site answered and has an order from the last day
+    False - the site answered and has none that recent (the read works)
+    None  - the site could not be read: the token, the url, or the site itself
+
+    Cached for five minutes, so a monitor polling health cannot hammer the site.
+    """
+    now = time.time() if now is None else now
+    if now - _QUIET_SITE_PROBE["at"] < 300:
+        return _QUIET_SITE_PROBE["value"]
+    value = site_order_activity_since(now - 86400)
+    _QUIET_SITE_PROBE["at"] = now
+    _QUIET_SITE_PROBE["value"] = value
+    return value
+
+
 def quiet_alert_tick(now=None):
     should, hours = should_quiet_alert(now)
     if not should:
@@ -4863,6 +4884,9 @@ def health():
         # Whether the quiet alert can see the site's orders: the shop is not
         # quiet while the mini app is taking orders.
         "quiet_alert_counts_site_orders": bool(ORDER_API and ORDER_TOKEN),
+        # and the read itself, proved here: true/false is the site answering,
+        # null means it could not be read at all
+        "quiet_alert_site_readable": quiet_site_probe(),
         "maintenance_until": (state["maintenance_until"].isoformat()
                               if state.get("maintenance_until") else None),
         "recovery": RECOVERY_STATUS,
