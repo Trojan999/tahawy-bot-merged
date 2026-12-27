@@ -2872,9 +2872,65 @@ def should_quiet_alert(now=None):
     return True, int(idle // 3600)
 
 
+def site_order_activity_since(ts):
+    """True when the shop's site took an order after `ts`.
+
+    The shop gets orders two ways: the bot's own chat and the mini app. The
+    quiet alert is about "nothing came in", so a site order is activity just as
+    much as a bot one - otherwise it fires while the site is busy, which teaches
+    him to ignore the one message that is meant to mean the WhatsApp line is
+    dead. The site is asked only when the alert is about to fire, so the check
+    costs nothing while the shop is busy. None means "could not ask": the alert
+    is not held back on a guess.
+    """
+    if not ORDER_API or not ORDER_TOKEN:
+        return None
+    try:
+        req = urllib.request.Request(
+            ORDER_API + "/api/admin/orders",
+            headers={"x-admin-token": ORDER_TOKEN, "accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            payload = json.loads(r.read().decode())
+    except Exception as e:
+        log("quiet alert: site orders unreadable", mask_text(e, 120))
+        return None
+    rows = payload.get("orders") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return None
+    return _site_orders_have_newer(rows, ts)
+
+
+def _site_orders_have_newer(rows, ts):
+    """True when one of the shop's site orders was placed after `ts`.
+
+    None when the rows carry no readable date at all: that is "could not tell",
+    which the caller treats like a site it could not reach.
+    """
+    newest = 0.0
+    for o in rows or []:
+        if not isinstance(o, dict):
+            continue
+        raw = str(o.get("createdAt") or "")
+        try:
+            when = datetime.strptime(raw[:19], "%Y-%m-%dT%H:%M:%S")
+        except Exception:
+            continue
+        newest = max(newest, when.replace(tzinfo=zoneinfo.ZoneInfo("UTC")).timestamp())
+    if not newest:
+        return None
+    return newest > float(ts or 0)
+
+
 def quiet_alert_tick(now=None):
     should, hours = should_quiet_alert(now)
     if not should:
+        return False
+    with quiet_lock:
+        last = quiet_state["last_activity"]
+    # a site order since the last bot activity means this stretch was not quiet
+    if site_order_activity_since(last):
+        note_activity()
+        log("quiet alert held: the site took an order")
         return False
     with quiet_lock:
         quiet_state["alerted"] = True
@@ -4804,6 +4860,9 @@ def health():
         "order_buttons": order_buttons_check(),
         # The wallet line on the card: live, and still warning where it must.
         "wallet_warning": wallet_warning_check(),
+        # Whether the quiet alert can see the site's orders: the shop is not
+        # quiet while the mini app is taking orders.
+        "quiet_alert_counts_site_orders": bool(ORDER_API and ORDER_TOKEN),
         "maintenance_until": (state["maintenance_until"].isoformat()
                               if state.get("maintenance_until") else None),
         "recovery": RECOVERY_STATUS,
