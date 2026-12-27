@@ -547,6 +547,28 @@ def customers_remember(wa_id, pid=None, sender=None):
     return customers_save()
 
 
+def customers_note_delivered(wa_id):
+    """Count one shipped order against this buyer, where a restart cannot lose it.
+
+    The order records keep only the last few across a restart, so on their own
+    they cannot answer "did this buyer ever get an order from us?". The customer
+    directory is the document that survives, and it is written off the request
+    thread: a press must not wait on a Telegram upload.
+    """
+    wa_id = str(wa_id or "")
+    if not wa_id:
+        return False
+    with customers_lock:
+        rec = customers.setdefault(wa_id, {})
+        rec["d"] = int(rec.get("d") or 0) + 1
+        rec["dt"] = int(time.time())
+    try:
+        threading.Thread(target=customers_save, daemon=True).start()
+    except Exception:
+        customers_save()
+    return True
+
+
 def customer_history_line(wa_id):
     """One plain line for the card. No judgement, no flags, no colours."""
     rec = customers_get(wa_id) or {}
@@ -558,6 +580,100 @@ def customer_history_line(wa_id):
         return "🧾 عميل جديد"
     word = "أوردر" if done == 1 else "أوردرات"
     return "🧾 عميل قديم — " + str(done) + " " + word + "، آخر مرة " + _age_text(rec.get("t"))
+
+
+# ------------------------------------------------------------ wallet warning
+# The one line he reads before «تم الشحن»: the same words the store's card
+# carries, so the same rule covers both places an order arrives. It shows when
+# the buyer has no earlier delivered order here, or when the order is large.
+# 500 EGP is where an order stops being small; below it, only a buyer with no
+# delivered order gets the line. Evidence missing reads as "no delivered
+# order": a warning on the wrong order costs him a look, a missing warning
+# costs him the money.
+BIG_ORDER_EGP = 500
+
+
+def delivered_before(wa_id, pubg=None, order_id=None):
+    """True only when this buyer already had an order that was really shipped.
+
+    Two sources, because neither is complete alone: the delivered count in the
+    customer directory (survives restarts, but only counts orders shipped since
+    it was added) and the order records (everything since boot, and only the
+    last few across a restart). A rejected or still-open order is not evidence.
+    """
+    try:
+        rec = customers_get(wa_id) or {}
+        if int(rec.get("d") or 0) > 0:
+            return True
+    except Exception:
+        pass
+    key = str(wa_id or "")[:24]
+    pid = str(pubg or "")
+    try:
+        with orders_lock:
+            recs = list(orders.items())
+    except Exception:
+        return False
+    for oid, r in recs:
+        if order_id and str(oid) == str(order_id):
+            continue
+        if r.get("status") != "ok" and not r.get("delivered_at"):
+            continue
+        if (key and str(r.get("key") or "") == key) or (pid and str(r.get("pubg") or "") == pid):
+            return True
+    return False
+
+
+def wallet_warning(wa_id, pubg, price, order_id=None, status=None):
+    """The line itself, or an empty string when the order needs no warning."""
+    if status in ("ok", "no"):
+        return ""
+    try:
+        big = int(price or 0) >= BIG_ORDER_EGP
+    except Exception:
+        big = True
+    fresh = not delivered_before(wa_id, pubg, order_id)
+    if not big and not fresh:
+        return ""
+    if big and fresh:
+        why = "أول طلب للعميل ده وطلب كبير"
+    elif big:
+        why = "طلب كبير"
+    else:
+        why = "أول طلب للعميل ده"
+    return "🚨 " + why + " — متضغطش «تم الشحن» قبل ما تشوف الفلوس في المحفظة"
+
+
+def wallet_warning_check():
+    """The wallet line proved from outside, on made-up orders only.
+
+    /health reads this. It answers the question the card cannot: is the rule
+    live in the process that is serving, and does it still warn where it must?
+    Nothing here touches a real order or a real customer.
+    """
+    key = "health:check"
+    try:
+        fresh_small = wallet_warning(key, "00000000000", 40)
+        with customers_lock:
+            had = key in customers
+            if not had:
+                customers[key] = {"n": 1, "d": 1}
+        try:
+            known_small = wallet_warning(key, "00000000000", 40)
+            big = wallet_warning(key, "00000000000", BIG_ORDER_EGP)
+        finally:
+            with customers_lock:
+                if not had:
+                    customers.pop(key, None)
+    except Exception as e:
+        return "broken: " + repr(e)[:60]
+    if not fresh_small:
+        return "silent on a first order"
+    if known_small:
+        return "warns on a known buyer"
+    if not big:
+        return "silent on a large order"
+    return "on (" + str(BIG_ORDER_EGP) + " EGP and up, or a first order)"
 
 
 def _age_text(ts):
@@ -2242,8 +2358,11 @@ def ensure_order_buttons(msg, markup, order_id=None):
 def card_text_from_record(order_id, rec):
     """The card rebuilt from the order record, for when the original is gone."""
     channel = "تيليجرام" if is_tg(str(rec.get("key") or "")) else "واتساب"
+    warn = wallet_warning(rec.get("key") or "", rec.get("pubg"), rec.get("amount"),
+                          order_id=order_id, status=rec.get("status"))
     return ("🆕 طلب جديد (" + channel + ")\n"
-            "🆔 رقم الطلب: " + str(order_id) + "\n"
+            + (warn + "\n" if warn else "")
+            + "🆔 رقم الطلب: " + str(order_id) + "\n"
             "🎮 الباقة: " + str(rec.get("pkg") or "-") + "\n"
             "💰 السعر: " + str(rec.get("amount") or "-") + " جنيه\n"
             "🔢 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
@@ -2867,7 +2986,11 @@ def mark_delivered(order_id):
             return False
         rec["status"] = "ok"
         rec["delivered_at"] = int(time.time())
-        return True
+        buyer = str(rec.get("key") or "")
+    # the shipped order is the evidence the next card reads, so it is counted
+    # where a restart cannot lose it (never inside the lock: it saves a file)
+    customers_note_delivered(buyer)
+    return True
 
 
 # ---- the late-delivery guarantee ------------------------------------------
@@ -4035,8 +4158,12 @@ def finish_order(wa_id, s, sender, name=""):
     else:
         head_line = "🆕 طلب جديد (واتساب)\n"
         contact_line = f"💬 رقم الواتساب: {wa_id}"
+    # the wallet line rides at the top of the card, right under the head line:
+    # it is the first thing he reads before he taps «تم الشحن»
+    warn = wallet_warning(wa_id, s.get("pubg"), PRICE.get(s["pkg"]), order_id=order_id)
     summary = (
         head_line
+        + (warn + "\n" if warn else "")
         + "💳 الدفع: لم يتم إرسال الأموال — العميل بعت صورة تحويل بس\n"
         + f"🆔 رقم الطلب: {order_id}\n"
         f"🎮 الباقة: {PRODUCT_LABEL.get(s['pkg'], s['pkg'])}\n"
@@ -4675,6 +4802,8 @@ def health():
         "panel_line": _safe_face_line(),
         # The buttons he ships and rejects with: proved here, not assumed.
         "order_buttons": order_buttons_check(),
+        # The wallet line on the card: live, and still warning where it must.
+        "wallet_warning": wallet_warning_check(),
         "maintenance_until": (state["maintenance_until"].isoformat()
                               if state.get("maintenance_until") else None),
         "recovery": RECOVERY_STATUS,
