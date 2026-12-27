@@ -2872,6 +2872,9 @@ def should_quiet_alert(now=None):
     return True, int(idle // 3600)
 
 
+_QUIET_SITE_LAST_ERROR = {"msg": ""}
+
+
 def site_order_activity_since(ts):
     """True when the shop's site took an order after `ts`.
 
@@ -2892,6 +2895,9 @@ def site_order_activity_since(ts):
         with urllib.request.urlopen(req, timeout=8) as r:
             payload = json.loads(r.read().decode())
     except Exception as e:
+        # the reason is kept for /health: a silent fallback is what let this go
+        # unnoticed, so the failure says what it was
+        _QUIET_SITE_LAST_ERROR["msg"] = type(e).__name__ + ": " + str(e)[:120]
         log("quiet alert: site orders unreadable", mask_text(e, 120))
         return None
     rows = payload.get("orders") if isinstance(payload, dict) else None
@@ -4887,6 +4893,8 @@ def health():
         # and the read itself, proved here: true/false is the site answering,
         # null means it could not be read at all
         "quiet_alert_site_readable": quiet_site_probe(),
+        # and why, when it is null
+        "quiet_alert_site_error": _QUIET_SITE_LAST_ERROR["msg"],
         "maintenance_until": (state["maintenance_until"].isoformat()
                               if state.get("maintenance_until") else None),
         "recovery": RECOVERY_STATUS,
