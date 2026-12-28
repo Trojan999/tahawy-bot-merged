@@ -2141,7 +2141,7 @@ PASS_PRODUCTS = [
     ("RP100", "رويال باس LV1-100", 620),
     ("ELITE", "إيليت بلس (Elite Pass Plus)", 1500),
     ("PRIME", "بريميوم / PRIME", 55),
-    ("PRIME_PLUS", "بريميوم بلس / PRIME PLUS", 470),
+    ("PRIME_PLUS", "بريميوم بلس / PRIME PLUS", 500),
 ]
 
 # What the customer reads for each product key, and what it costs.
