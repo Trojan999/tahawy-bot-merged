@@ -2140,8 +2140,8 @@ PASS_PRODUCTS = [
     ("RP50", "رويال باس LV1-50", 300),
     ("RP100", "رويال باس LV1-100", 620),
     ("ELITE", "إيليت بلس (Elite Pass Plus)", 1500),
-    ("PRIME", "بريميوم / PRIME", 55),
-    ("PRIME_PLUS", "بريميوم بلس / PRIME PLUS", 500),
+    ("PRIME", "برايم / PRIME", 55),
+    ("PRIME_PLUS", "برايم بلس / PRIME PLUS", 500),
 ]
 
 # What the customer reads for each product key, and what it costs.
@@ -2159,7 +2159,7 @@ TG_ITEMS = UC_ITEMS + [(k, l, p) for k, l, p in PASS_PRODUCTS]
 CATEGORIES = [
     ("uc", "\U0001F3AE \u0634\u062f\u0627\u062a UC"),
     ("rp", "\U0001F39F\uFE0F \u0631\u0648\u064a\u0627\u0644 \u0628\u0627\u0633 RP"),
-    ("prem", "\U0001F4A0 \u0628\u0631\u064a\u0645\u064a\u0648\u0645"),
+    ("prem", "\U0001F4A0 \u0628\u0631\u0627\u064a\u0645"),
 ]
 CATEGORY_ITEMS = {
     "uc": [k for k, _ in WA_CASH],
