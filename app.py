@@ -1536,6 +1536,59 @@ def admin_cmd(m):
         return
     send_admin_panel("لوحة تحكم البوت")
 
+# ---- numbers he can copy with one tap -------------------------------------
+# Every number on a card is wrapped in <code>: Telegram copies a code span on
+# a tap, and a code span is not broken across lines, so a long id stays whole.
+def hcode(value):
+    """A number as Telegram's copyable code span."""
+    text = str(value if value not in (None, "") else "-")
+    return "<code>" + html.escape(text, quote=False) + "</code>"
+
+
+def hesc(value):
+    """Free text from an order, safe to put inside an HTML message."""
+    return html.escape(str(value if value not in (None, "") else "-"), quote=False)
+
+
+def strip_tags(text):
+    """The same message without markup, for the retry if Telegram refuses it."""
+    return html.unescape(re.sub(r"</?code>", "", str(text or "")))
+
+
+class CopyButton(types.InlineKeyboardButton):
+    """A button that puts a number on the clipboard in one tap.
+
+    The bundled telegram library predates copy_text and drops it, so it is
+    added back on the way out. If the API ever refuses the keyboard the caller
+    falls back to the plain buttons - a card never goes out unactionable.
+    """
+
+    def __init__(self, text, copy_text=None, **kw):
+        super().__init__(text, **kw)
+        self.copy_text = copy_text
+
+    def to_dict(self):
+        d = super().to_dict()
+        if self.copy_text:
+            d["copy_text"] = {"text": str(self.copy_text)}
+        return d
+
+
+def copy_number_buttons(markup, player_id=None, wallet=None):
+    """The row of copy buttons under a card, when the numbers are known."""
+    row = []
+    if player_id:
+        row.append(CopyButton("📋 نسخ رقم اللاعب", copy_text=player_id))
+    if wallet:
+        row.append(CopyButton("📋 نسخ رقم المحوّل", copy_text=wallet))
+    if not row:
+        return markup
+    if markup is None:
+        markup = types.InlineKeyboardMarkup()
+    markup.add(*row)
+    return markup
+
+
 # ---- the admin's order search: a TH- code, a bot order, or a customer's phone
 SITE_STATUS_AR = {"received": "في الانتظار ⏳", "processing": "قيد التنفيذ ⏳",
                   "delivered": "تم الشحن ✅", "cancelled": "ملغي ❌"}
@@ -1574,34 +1627,43 @@ def site_time_ar(value):
 
 
 def site_order_card_admin(code, rec):
-    """One website order as the admin needs it: what, how much, for whom, when."""
+    """One website order as the admin needs it: what, how much, for whom, when.
+
+    Every number is a copyable code span, and the free text from the site is
+    escaped: the card is sent with parse_mode HTML.
+    """
     st = SITE_STATUS_AR.get(str(rec.get("status") or ""), str(rec.get("status") or "-"))
-    lines = ["🧾 أوردر " + code + " — " + st,
-             "🎮 الباقة: " + str(rec.get("packageTitle") or rec.get("packageId") or "-"),
-             "💰 السعر: " + str(rec.get("price") if rec.get("price") is not None else "-") + " جنيه",
-             "🔢 ID اللاعب: " + str(rec.get("playerId") or "-")]
+    lines = ["🧾 أوردر " + hcode(code) + " — " + hesc(st),
+             "🎮 الباقة: " + hesc(rec.get("packageTitle") or rec.get("packageId") or "-"),
+             "💰 السعر: " + hcode(rec.get("price") if rec.get("price") is not None else "-") + " جنيه",
+             "🔢 ID اللاعب: " + hcode(rec.get("playerId") or "-")]
     if rec.get("playerName"):
-        lines.append("👤 الاسم: " + str(rec.get("playerName")))
-    lines.append("💳 الدفع: " + str(rec.get("paymentLabel") or rec.get("paymentId") or "-"))
+        lines.append("👤 الاسم: " + hesc(rec.get("playerName")))
+    lines.append("💳 الدفع: " + hesc(rec.get("paymentLabel") or rec.get("paymentId") or "-"))
     if rec.get("walletNumber"):
-        lines.append("📱 المحفظة اللي حوّل منها: " + str(rec.get("walletNumber")))
+        lines.append("📱 المحفظة اللي حوّل منها: " + hcode(rec.get("walletNumber")))
     if rec.get("createdAt"):
-        lines.append("🕒 وقت الطلب: " + site_time_ar(rec.get("createdAt")))
+        lines.append("🕒 وقت الطلب: " + hesc(site_time_ar(rec.get("createdAt"))))
     if rec.get("proof"):
         lines.append("📸 صورة التحويل: موجودة")
     if rec.get("note"):
-        lines.append("📝 " + str(rec.get("note"))[:120])
+        lines.append("📝 " + hesc(str(rec.get("note"))[:120]))
     return "\n".join(lines)
 
 
 def bot_order_card(oid, rec):
     label = {"open": "مفتوح ⏳", "ok": "تم الشحن ✅", "no": "مرفوض ❌"}.get(rec.get("status"), "غير معروف")
-    return ("🧾 " + oid + " — " + label + "\n"
-            "🎮 الباقة: " + PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-")) + "\n"
-            "💰 السعر: " + str(rec.get("amount") if rec.get("amount") is not None else "-") + " جنيه\n"
-            "🔢 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
-            "📱 العميل: " + str(rec.get("wa") or "-") + "\n"
-            "🕒 وقت الطلب: " + str(rec.get("ts") or "-"))
+    # The stored display is masked; the full number is what he copies and calls.
+    phone = rec.get("wa") or "-"
+    key = str(rec.get("key") or "")
+    if key and not is_tg(key):
+        phone = re.sub(r"\D", "", key) or phone
+    return ("🧾 " + hcode(oid) + " — " + hesc(label) + "\n"
+            "🎮 الباقة: " + hesc(PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-"))) + "\n"
+            "💰 السعر: " + hcode(rec.get("amount") if rec.get("amount") is not None else "-") + " جنيه\n"
+            "🔢 ID اللاعب: " + hcode(rec.get("pubg") or "-") + "\n"
+            "📱 العميل: " + hcode(phone) + "\n"
+            "🕒 وقت الطلب: " + hesc(rec.get("ts") or "-"))
 
 
 def orders_by_phone(digits):
@@ -1718,9 +1780,9 @@ def order_cmd(m):
         m2 = types.InlineKeyboardMarkup()
         for label, cb in buttons:
             m2.add(types.InlineKeyboardButton(label, callback_data=cb))
-        bot.send_message(ADMIN, text, reply_markup=m2)
+        bot.send_message(ADMIN, text, reply_markup=m2, parse_mode="HTML")
         return
-    bot.send_message(ADMIN, text)
+    bot.send_message(ADMIN, text, parse_mode="HTML")
 
 
 @bot.message_handler(commands=['disk'])
@@ -1816,7 +1878,9 @@ def all_cb(c):
         if oid.upper().startswith("TH"):
             state, rec = site_order_record(oid.upper())
             if state is True:
-                bot.send_message(cid, site_order_card_admin(oid.upper(), rec or {}))
+                _send_card_html(cid, site_order_card_admin(oid.upper(), rec or {}), None,
+                                copy_number_buttons(None, (rec or {}).get("playerId"),
+                                                    (rec or {}).get("walletNumber")))
             elif state is False:
                 bot.send_message(cid, "مفيش أوردر بالرقم " + oid + " على الموقع.")
             else:
@@ -1824,7 +1888,8 @@ def all_cb(c):
             return
         with orders_lock:
             rec = dict(orders.get(oid) or {})
-        bot.send_message(cid, bot_order_card(oid, rec) if rec else ("مفيش طلب بالرقم " + oid + " في السجل."))
+        bot.send_message(cid, bot_order_card(oid, rec) if rec else ("مفيش طلب بالرقم " + oid + " في السجل."),
+                         parse_mode="HTML" if rec else None)
         return
     if d.startswith("sth:") and uid == ADMIN:
         # the stop button on a site order's alert line
@@ -2553,6 +2618,14 @@ def order_card_markup(order_id, wa_id=None):
     markup.add(btn("✅ نعم تم الشحن", f"wa:ok:{order_id}"),
                btn("❌ رفض", f"wa:no:{order_id}"))
     markup.add(btn("👀 شفت — وقّف التنبيه", f"wa:seen:{order_id}"))
+    # The numbers on the card copy on a tap, like the numbers in its text.
+    with orders_lock:
+        rec = dict(orders.get(str(order_id)) or {})
+    wallet = None
+    key = str(rec.get("key") or "")
+    if key and not is_tg(key):
+        wallet = re.sub(r"\D", "", key) or None
+    markup = copy_number_buttons(markup, rec.get("pubg"), wallet)
     return queue_wait_button(markup)
 
 
@@ -2581,7 +2654,7 @@ def order_buttons_check():
         return "broken: " + repr(e)[:60]
     if markup is None:
         return "no keyboard"
-    data = [b.callback_data for row in markup.keyboard for b in row]
+    data = [b.callback_data for row in markup.keyboard for b in row if b.callback_data]
     if not data:
         return "no buttons"
     if any((not d) or len(str(d).encode()) > 64 for d in data):
@@ -2617,13 +2690,13 @@ def card_text_from_record(order_id, rec):
     channel = "تيليجرام" if is_tg(str(rec.get("key") or "")) else "واتساب"
     warn = wallet_warning(rec.get("key") or "", rec.get("pubg"), rec.get("amount"),
                           order_id=order_id, status=rec.get("status"))
-    return ("🆕 طلب جديد (" + channel + ")\n"
-            + (warn + "\n" if warn else "")
-            + "🆔 رقم الطلب: " + str(order_id) + "\n"
-            "🎮 الباقة: " + str(rec.get("pkg") or "-") + "\n"
-            "💰 السعر: " + str(rec.get("amount") or "-") + " جنيه\n"
-            "🔢 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
-            "📱 الرقم اللي حوّل منه: " + str(rec.get("wa") or "-"))
+    return ("🆕 طلب جديد (" + hesc(channel) + ")\n"
+            + (hesc(warn) + "\n" if warn else "")
+            + "🆔 رقم الطلب: " + hcode(order_id) + "\n"
+            "🎮 الباقة: " + hesc(rec.get("pkg") or "-") + "\n"
+            "💰 السعر: " + hcode(rec.get("amount") or "-") + " جنيه\n"
+            "🔢 ID اللاعب: " + hcode(rec.get("pubg") or "-") + "\n"
+            "📱 الرقم اللي حوّل منه: " + hcode(rec.get("wa") or "-"))
 
 
 def repost_card(order_id, body, proof=None, ptype="image/jpeg", proof_file=None, wa_id=None):
@@ -3011,15 +3084,32 @@ def nudge_card_text(code, minutes, card_body, last=False):
     return nudge_head(minutes, last) + "\n\n" + body
 
 
+def _send_card_html(chat, text, reply_to, markup):
+    """Send a card as HTML, falling back to the same text without markup.
+
+    The card carries <code> spans so every number copies on a tap. If Telegram
+    refuses the markup for any reason the card still goes out - plain, never
+    lost - and the failure is written to the log.
+    """
+    kw = {"reply_markup": markup, "parse_mode": "HTML"}
+    if reply_to:
+        kw["reply_to_message_id"] = reply_to
+        kw["allow_sending_without_reply"] = True
+    try:
+        return bot.send_message(chat, text, **kw)
+    except Exception as e:
+        rlog("card html send failed, sending plain:", repr(e)[:120])
+        kw.pop("parse_mode", None)
+        return bot.send_message(chat, strip_tags(text), **kw)
+
+
 def send_queue_nudge(order_id, rec, minutes):
     info = wa_orders.get(order_id) or {}
     with orders_lock:
         stored = dict(orders.get(order_id) or {})
     pkg = info.get("pkg") or stored.get("pkg") or "-"
     last = minutes >= NUDGE_AT_MINUTES[-1]
-    with wa_cards_lock:
-        card = dict(wa_cards.get(str(order_id)) or {})
-    card_body = card.get("text") or card_text_from_record(order_id, stored)
+    card_body = card_text_from_record(order_id, stored)
     text = nudge_card_text(order_id, minutes, card_body, last)
     # A reply to the order's own card: tapping the nudge jumps back to that
     # message. If the card id is unknown (an order restored from an older
@@ -3045,9 +3135,7 @@ def send_queue_nudge(order_id, rec, minutes):
             note_nudge(order_id, "repost failed", None, repr(e))
     if mid:
         try:
-            res = bot.send_message(ADMIN, text, reply_to_message_id=mid,
-                                   allow_sending_without_reply=True,
-                                   reply_markup=order_card_markup(order_id))
+            res = _send_card_html(ADMIN, text, mid, order_card_markup(order_id))
             sent = True
             # Telegram answers with reply_to_message only when the quote was
             # really attached; without it the message went out plain.
@@ -3061,7 +3149,7 @@ def send_queue_nudge(order_id, rec, minutes):
             note_nudge(order_id, "reply failed", mid, repr(e))
     if not sent:
         try:
-            res = bot.send_message(ADMIN, text, reply_markup=order_card_markup(order_id))
+            res = _send_card_html(ADMIN, text, None, order_card_markup(order_id))
             note_nudge(order_id, "plain", None)
             ensure_order_buttons(res, order_card_markup(order_id), order_id)
         except Exception as e:
@@ -3241,12 +3329,9 @@ def send_site_nudge(code, rec, minutes):
             reply_to = int(tg.get("orderMsg") or 0) or None
         except (TypeError, ValueError):
             reply_to = None
+    markup = copy_number_buttons(markup, rec.get("playerId"), rec.get("walletNumber"))
     try:
-        if reply_to:
-            msg = bot.send_message(ADMIN, text, reply_to_message_id=reply_to,
-                                   allow_sending_without_reply=True, reply_markup=markup)
-        else:
-            msg = bot.send_message(ADMIN, text, reply_markup=markup)
+        msg = _send_card_html(ADMIN, text, reply_to, markup)
     except Exception as e:
         note_nudge(code, "site send failed", None, repr(e))
         return False
@@ -4244,13 +4329,15 @@ def _send_admin_photo(text, photo, photo_type="image/jpeg", markup=None, order_i
     if isinstance(photo, (bytes, bytearray)):
         data = bytes(photo)
         tries = (
-            ("photo", lambda: bot.send_photo(ADMIN, data, caption=caption, reply_markup=markup)),
+            ("photo", lambda: bot.send_photo(ADMIN, data, caption=caption, reply_markup=markup,
+                                             parse_mode="HTML")),
             ("document", lambda: bot.send_document(ADMIN, ("proof.jpg", data),
-                                                   caption=caption, reply_markup=markup)),
+                                                   caption=caption, reply_markup=markup,
+                                                   parse_mode="HTML")),
         )
     else:
         tries = (("photo-id", lambda: bot.send_photo(ADMIN, photo, caption=caption,
-                                                     reply_markup=markup)),)
+                                                     reply_markup=markup, parse_mode="HTML")),)
     for name, call in tries:
         try:
             msg = call()
@@ -4281,7 +4368,11 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
                 # A card that lost its photo must say so: a card that looks
                 # complete without it is how the shop ships an unverified order.
                 body += "\n⚠️ صورة التحويل مش مرفقة — اطلبها من العميل"
-            sent = bot.send_message(ADMIN, body, reply_markup=markup)
+            try:
+                sent = bot.send_message(ADMIN, body, reply_markup=markup, parse_mode="HTML")
+            except Exception as e:
+                rlog("card html send failed, sending plain:", repr(e)[:120])
+                sent = bot.send_message(ADMIN, strip_tags(body), reply_markup=markup)
         ensure_order_buttons(sent, markup, order_id)
         # Record the message so the admin chat's own cleanup can delete the
         # oldest orders later - WhatsApp orders used to be invisible to it.
@@ -4740,22 +4831,22 @@ def finish_order(wa_id, s, sender, name=""):
     # Telegram order was labelled "WhatsApp" with "tg:12345" as the number.
     if is_tg(wa_id):
         head_line = "🆕 طلب جديد (تيليجرام)\n"
-        contact_line = f"💬 حساب التيليجرام: {tg_chat_id(wa_id) or wa_id}"
+        contact_line = "💬 حساب التيليجرام: " + hcode(tg_chat_id(wa_id) or wa_id)
     else:
         head_line = "🆕 طلب جديد (واتساب)\n"
-        contact_line = f"💬 رقم الواتساب: {wa_id}"
+        contact_line = "💬 رقم الواتساب: " + hcode(wa_id)
     # the wallet line rides at the top of the card, right under the head line:
     # it is the first thing he reads before he taps «تم الشحن»
     warn = wallet_warning(wa_id, s.get("pubg"), PRICE.get(s["pkg"]), order_id=order_id)
     summary = (
         head_line
-        + (warn + "\n" if warn else "")
+        + (hesc(warn) + "\n" if warn else "")
         + "💳 الدفع: لم يتم إرسال الأموال — العميل بعت صورة تحويل بس\n"
-        + f"🆔 رقم الطلب: {order_id}\n"
-        f"🎮 الباقة: {PRODUCT_LABEL.get(s['pkg'], s['pkg'])}\n"
-        f"💰 السعر: {PRICE[s['pkg']]} جنيه\n"
-        f"🔢 ID اللاعب: {s['pubg']}\n"
-        + f"📱 الرقم اللي حوّل منه: {sender}\n"
+        + "🆔 رقم الطلب: " + hcode(order_id) + "\n"
+        + "🎮 الباقة: " + hesc(PRODUCT_LABEL.get(s['pkg'], s['pkg'])) + "\n"
+        + "💰 السعر: " + hcode(PRICE[s['pkg']]) + " جنيه\n"
+        + "🔢 ID اللاعب: " + hcode(s['pubg']) + "\n"
+        + "📱 الرقم اللي حوّل منه: " + hcode(sender) + "\n"
         + contact_line
     )
     # No empty label on the card: a line with nothing in it is noise on a
@@ -4813,7 +4904,7 @@ def finish_order(wa_id, s, sender, name=""):
                 s["proof_type"] = ctype2 or s.get("proof_type") or "image/jpeg"
         except Exception as e:
             print("proof refetch failed", mask_text(e, 120), flush=True)
-    summary += "\n" + history_line
+    summary += "\n" + hesc(history_line)
     if not COUNTER_TRUSTED:
         summary += "\n⚠️ العدّاد مش مقروء — الرقم مؤقت"
     remember_card(order_id, summary, proof, s.get("proof_type", "image/jpeg"), wa_id)
