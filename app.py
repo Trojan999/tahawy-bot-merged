@@ -313,6 +313,7 @@ def _pack_orders():
                     # the late rule counts from this moment and has to survive
                     # a deploy, otherwise the clock starts again every restart.
                     "k": str(rec.get("key", ""))[:24],
+                    "pn": str(rec.get("pname") or "")[:40],
                     "pa": int(rec.get("paid_at") or 0),
                     "lt": int(rec.get("late") or 0),
                     # The proof photo's Telegram file id: the image itself is
@@ -351,6 +352,7 @@ def _unpack_orders(packed):
                         "ts": val.get("t", ""),
                         "who": val.get("b", ""),
                         "key": val.get("k", ""),
+                        "pname": str(val.get("pn") or ""),
                         "paid_at": int(val.get("pa") or 0),
                         "late": int(val.get("lt") or 0),
                         "proof_file": str(val.get("pf") or ""),
@@ -2720,6 +2722,9 @@ def card_text_from_record(order_id, rec):
             "🎮 الباقة: " + hcode(PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-"))) + "\n"
             "💰 السعر: " + hcode(rec.get("amount") or "-") + " جنيه\n"
             "🔢 ID اللاعب: " + hcode(rec.get("pubg") or "-") + "\n"
+            + ("👤 الاسم: " + hcode(str(rec.get("pname")).strip()) + "\n"
+               if str(rec.get("pname") or "").strip()
+               else "⚠️ الاسم مش متأكد — راجع الـ ID\n")
             + ("💬 حساب التيليجرام: " + hcode(tg_chat_id(key) or key) + "\n"
                if is_tg(key) else "📱 المحوّل من: " + hcode(phone) + "\n"))
 
@@ -4920,6 +4925,15 @@ def finish_order(wa_id, s, sender, name=""):
         wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
     paid = s.get("amount") if s.get("amount") is not None else PRICE[s["pkg"]]
     record_order(order_id, s["pkg"], s["pubg"], wa_id, paid)
+    # The name the customer is known by, kept on the record: the card rebuilt
+    # for a reminder has to say who the order is for, not just an id.
+    try:
+        nm = str(s.get("pending_name") or s.get("name") or "").strip()
+        if nm:
+            with orders_lock:
+                orders.setdefault(order_id, {})["pname"] = nm[:40]
+    except Exception as e:
+        print("order name save failed", mask_text(e, 120))
     # Remember what he ordered with, off the request thread so the card is
     # not held up by a Telegram upload.
     try:
