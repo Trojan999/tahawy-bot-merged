@@ -1663,7 +1663,7 @@ def bot_order_card(oid, rec):
     phone = rec.get("wa") or "-"
     key = str(rec.get("key") or "")
     if key and not is_tg(key):
-        phone = re.sub(r"\D", "", key) or phone
+        phone = local_phone(key) or phone
     return ("🧾 " + hcode(oid) + " — " + hesc(label) + "\n"
             "🎮 الباقة: " + hcode(PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-"))) + "\n"
             "💰 السعر: " + hcode(rec.get("amount") if rec.get("amount") is not None else "-") + " جنيه\n"
@@ -2634,7 +2634,7 @@ def order_card_markup(order_id, wa_id=None):
     wallet = None
     key = str(rec.get("key") or "")
     if key and not is_tg(key):
-        wallet = re.sub(r"\D", "", key) or None
+        wallet = local_phone(key) or None
     markup = copy_number_buttons(markup, rec.get("pubg"), wallet)
     return queue_wait_button(markup)
 
@@ -2695,18 +2695,32 @@ def ensure_order_buttons(msg, markup, order_id=None):
     return ok
 
 
+def local_phone(digits):
+    """The number as the transfer shows it: Egypt's 20 dropped from the front."""
+    d = re.sub(r"\D", "", str(digits or ""))
+    if len(d) == 12 and d.startswith("20"):
+        d = "0" + d[2:]
+    return d
+
+
 def card_text_from_record(order_id, rec):
     """The card rebuilt from the order record, for when the original is gone."""
-    channel = "تيليجرام" if is_tg(str(rec.get("key") or "")) else "واتساب"
-    warn = wallet_warning(rec.get("key") or "", rec.get("pubg"), rec.get("amount"),
+    key = str(rec.get("key") or "")
+    channel = "تيليجرام" if is_tg(key) else "واتساب"
+    # The stored display is masked ("****5832"); the shop matches the transfer on
+    # the whole number, so the card shows and copies the whole number.
+    phone = rec.get("wa") or "-"
+    if key and not is_tg(key):
+        phone = local_phone(key) or phone
+    warn = wallet_warning(key, rec.get("pubg"), rec.get("amount"),
                           order_id=order_id, status=rec.get("status"))
     return ("🆕 طلب جديد (" + hesc(channel) + ")\n"
             + (hesc(warn) + "\n" if warn else "")
             + "🆔 رقم الطلب: " + hcode(order_id) + "\n"
-            "🎮 الباقة: " + hesc(rec.get("pkg") or "-") + "\n"
+            "🎮 الباقة: " + hcode(PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-"))) + "\n"
             "💰 السعر: " + hcode(rec.get("amount") or "-") + " جنيه\n"
             "🔢 ID اللاعب: " + hcode(rec.get("pubg") or "-") + "\n"
-            "📱 الرقم اللي حوّل منه: " + hcode(rec.get("wa") or "-"))
+            "📱 المحوّل من: " + hcode(phone))
 
 
 def repost_card(order_id, body, proof=None, ptype="image/jpeg", proof_file=None, wa_id=None):
@@ -2767,7 +2781,9 @@ def post_order_card(order_id):
         rec = dict(orders.get(order_id) or {})
     if not card.get("text") and not rec:
         return False
-    body = card.get("text") or card_text_from_record(order_id, rec)
+    # Always drawn from the record: a stored card can be an old format with a
+    # masked number, and the reminder has to read like the card he knows.
+    body = card_text_from_record(order_id, rec) if rec else card.get("text")
     wa_id = card.get("wa_id") or str(rec.get("key") or "")
     return repost_card(order_id, body, card.get("proof"), card.get("ptype") or "image/jpeg",
                        card.get("proof_file") or rec.get("proof_file"), wa_id)
@@ -2966,7 +2982,7 @@ def repost_next_order(acted_id):
     # masked line on the card - rebuilding with the masked one dropped the
     # buttons, and an order he cannot act on is an order he scrolls past.
     wa_id = card.get("wa_id") or str(rec.get("key") or "")
-    body = card.get("text") or card_text_from_record(nxt, rec)
+    body = card_text_from_record(nxt, rec) if rec else card.get("text")
     for line in body.split("\n"):
         if line.startswith("\U0001f4cb في الانتظار"):
             body = body.replace("\n" + line, "")
@@ -5792,6 +5808,39 @@ def card_probe():
         return {"ok": False, "error": repr(e)[:160]}, 500
     return {"ok": True, "kind": kind, "code": code,
             "mid": getattr(msg, "message_id", None), "text": prefix + body}
+
+
+@app.get("/nudge-test")
+def nudge_test():
+    """Place one real order record and let the real minute loop nudge it.
+
+    Guarded like /lookup-probe. Nothing is faked: the order goes into the same
+    records the shop uses, the same clock picks it up, and the same sender posts
+    the reminder. cleanup=1 removes the record again.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"nudge-test", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    if (request.args.get("cleanup") or "") == "1":
+        oid = (request.args.get("order") or "").strip()
+        with orders_lock:
+            orders.pop(oid, None)
+        clear_pending_order(oid)
+        return {"ok": True, "removed": oid}
+    oid = "T" + time.strftime("%H%M%S")
+    key = TG_PREFIX + str(ADMIN)
+    with orders_lock:
+        orders[oid] = {"status": "open", "pkg": "30UC", "pubg": "570980785",
+                       "wa": mask(key), "amount": 40, "ts": time.strftime("%H:%M"),
+                       "key": key, "paid_at": int(time.time())}
+    try:
+        register_pending_order(oid, key)
+    except Exception as e:
+        rlog("nudge test: could not register", repr(e)[:120])
+    return {"ok": True, "order": oid,
+            "card": card_text_from_record(oid, orders.get(oid) or {})}
 
 
 @app.get("/webhook")
