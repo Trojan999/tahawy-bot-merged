@@ -6216,8 +6216,12 @@ def card_edit():
             return {"ok": False, "error": "no record for " + code}, 404
         body = card_text_from_record(code, brec)
         markup = order_card_markup(code)
-    payload = {"chat_id": ADMIN, "message_id": int(mid), "text": body,
-               "parse_mode": "HTML"}
+    payload = {"chat_id": ADMIN, "message_id": int(mid), "text": body}
+    # Telegram only auto-detects phone numbers and hashtags on a message it is
+    # not parsing markup for. plain=1 sends the card exactly as the website's
+    # card went out at 20:48, which is the one he called correct.
+    if (request.args.get("plain") or "") != "1":
+        payload["parse_mode"] = "HTML"
     try:
         payload["reply_markup"] = json.dumps(markup.to_dict())
     except Exception:
