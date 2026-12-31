@@ -11,6 +11,7 @@ import zlib
 import re
 import traceback
 import urllib.request
+import urllib.error
 from datetime import datetime, timedelta, date
 import zoneinfo
 
@@ -6233,8 +6234,13 @@ def card_edit():
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=20) as r:
             j = json.loads(r.read().decode())
-    except Exception as e:
-        return {"ok": False, "error": mask_text(e, 160)}, 500
+    except urllib.error.HTTPError as e:
+        # Telegram answers a refusal with the reason in the body; without this
+        # the caller only sees "400 Bad Request" and learns nothing.
+        try:
+            j = json.loads(e.read().decode())
+        except Exception:
+            j = {"ok": False, "description": repr(e)[:160]}
     res = j.get("result") or {}
     ents = res.get("entities") or []
     return {"ok": bool(j.get("ok")), "mid": res.get("message_id"),
