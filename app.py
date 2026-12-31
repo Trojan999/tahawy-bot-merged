@@ -1656,9 +1656,16 @@ def admin_cmd(m):
 # Every number on a card is wrapped in <code>: Telegram copies a code span on
 # a tap, and a code span is not broken across lines, so a long id stays whole.
 def hcode(value):
-    """A number as Telegram's copyable code span."""
+    """A value as plain escaped text - never a code span.
+
+    Wrapping the numbers in <code> turned them grey monospace on his phone. The
+    card he pointed at as correct was plain text: Telegram detected the phone
+    numbers itself, which is what makes them blue and copyable. So the value is
+    escaped and sent as it is, with parse_mode HTML still on so free text from
+    a customer cannot inject markup.
+    """
     text = str(value if value not in (None, "") else "-")
-    return "<code>" + html.escape(text, quote=False) + "</code>"
+    return html.escape(text, quote=False)
 
 
 def hesc(value):
@@ -1751,7 +1758,7 @@ def site_order_card_admin(code, rec):
     of its own, with no number inside it.
     """
     st = SITE_STATUS_AR.get(str(rec.get("status") or ""), str(rec.get("status") or "-"))
-    lines = ["🧾 أوردر " + hcode(code) + " — " + hesc(st),
+    lines = ["🧾 أوردر #" + hcode(code) + " — " + hesc(st),
              "🎮 الباقة: " + hcode(rec.get("packageTitle") or rec.get("packageId") or "-"),
              "💰 السعر: " + hcode(rec.get("price") if rec.get("price") is not None else "-") + " جنيه",
              "🔢 ID اللاعب: " + hcode(rec.get("playerId") or "-")]
@@ -3951,7 +3958,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-31 card = site shape, panel save on every order, caption entity probe"
+BUILD_MARKER = "2026-12-31 card: plain text so Telegram links the numbers, # before the code"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -6173,6 +6180,69 @@ def nudge_test():
         rlog("nudge test: panel save failed", repr(e)[:120])
     return {"ok": True, "order": oid,
             "card": card_text_from_record(oid, orders.get(oid) or {})}
+
+
+@app.get("/card-edit")
+def card_edit():
+    """Rewrite one order card where it already stands, and report what Telegram
+    made of it.
+
+    An edit sends no notification, so the shop can be shown a corrected card
+    without another buzz at night. The reply carries the entities Telegram
+    parsed - phone_number and hashtag are what render blue and copy on a tap -
+    so "the numbers are links now" is answered by the API, not by the code.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"card-edit", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    code = (request.args.get("code") or "").strip().upper()
+    if not code:
+        return {"ok": False, "error": "code"}, 400
+    mid = (request.args.get("mid") or "").strip() or card_msg_of(code)
+    if not mid:
+        return {"ok": False, "error": "no card id for " + code}, 404
+    body = None
+    if code.startswith("TH"):
+        state, rec = site_order_record(code)
+        if state is True:
+            body = site_order_card_admin(code, rec or {})
+        markup = site_nudge_markup(code)
+    if body is None:
+        with orders_lock:
+            brec = dict(orders.get(code) or {})
+        if not brec:
+            return {"ok": False, "error": "no record for " + code}, 404
+        body = card_text_from_record(code, brec)
+        markup = order_card_markup(code)
+    payload = {"chat_id": ADMIN, "message_id": int(mid), "text": body,
+               "parse_mode": "HTML"}
+    try:
+        payload["reply_markup"] = json.dumps(markup.to_dict())
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(
+            "https://api.telegram.org/bot" + TOKEN + "/editMessageText",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            j = json.loads(r.read().decode())
+    except Exception as e:
+        return {"ok": False, "error": mask_text(e, 160)}, 500
+    res = j.get("result") or {}
+    ents = res.get("entities") or []
+    return {"ok": bool(j.get("ok")), "mid": res.get("message_id"),
+            "types": [e.get("type") for e in ents],
+            "entities": [{"type": e.get("type"), "offset": e.get("offset"),
+                          "length": e.get("length"),
+                          "value": (res.get("text") or "")[e.get("offset", 0):
+                                    e.get("offset", 0) + e.get("length", 0)]}
+                         for e in ents],
+            "text": body,
+            "stored_text_has_literal_tags": "<code>" in (res.get("text") or ""),
+            "error": j.get("description")}
 
 
 @app.get("/order-restore")
