@@ -2057,7 +2057,11 @@ def all_cb(c):
                 clear_pending_order(order_id)
                 if settled:
                     if is_tg(wa_id):
-                        send_buttons(wa_id, delivery_confirmation_text(order_id))
+                        # «معاملة أخرى» under the last message too, so a
+                        # customer orders again without typing /start.
+                        send_buttons(wa_id, delivery_confirmation_text(order_id),
+                                     [("cmd:menu", "🔄 معاملة أخرى"),
+                                      ("cmd:support", "🛟 للشكوى والدعم")])
                     else:
                         # WhatsApp keeps the message it has always had.
                         send_buttons(wa_id, CONFIRM_TEXT)
@@ -3627,9 +3631,9 @@ def delivery_confirmation_text(order_id):
     pid = str(rec.get("pubg") or "-")
     return (
         "✅ تم شحن طلبك\n"
-        "🆔 الطلب: " + str(order_id) + "\n"
-        "🎮 الباقة: " + PRODUCT_LABEL.get(pkg, pkg) + "\n"
-        "🔢 ID اللاعب: " + pid + "\n"
+        "🆔 الطلب: " + hcode(order_id) + "\n"
+        "🎮 الباقة: " + hcode(PRODUCT_LABEL.get(pkg, pkg)) + "\n"
+        "🔢 ID اللاعب: " + hcode(pid) + "\n"
         "🕒 وقت التسليم: " + clock_ar() + "\n\n"
         "لو ناقصك أي حاجة ابعتلنا هنا."
     )
@@ -4106,7 +4110,13 @@ def send_buttons(wa_id, body, buttons=None):
             m = types.InlineKeyboardMarkup()
             for i, t in (buttons or []):
                 m.add(types.InlineKeyboardButton(t[:60], callback_data=str(i)))
-            return bot.send_message(cid, body[:4096], reply_markup=m)
+            try:
+                return bot.send_message(cid, body[:4096], reply_markup=m, parse_mode="HTML")
+            except Exception as e:
+                # A body with a bare & or < is not HTML: send it as it is rather
+                # than lose the message.
+                print("tg html failed, sending plain", mask_text(e, 120))
+                return bot.send_message(cid, strip_tags(body)[:4096], reply_markup=m)
         except Exception as e:
             print("tg buttons failed", mask_text(e, 120))
             return None
@@ -4787,7 +4797,7 @@ def ask_sender_confirm(wa_id, s, sender):
     s["step"] = "confirm_sender"
     send_buttons(
         wa_id,
-        "هتحوّل من الرقم ده؟\n\n" + sender + "\n\n"
+        "هتحوّل من الرقم ده؟\n\n" + hcode(sender) + "\n\n"
         "راجعه كويس — لو فيه رقم غلط مش هنعرف نطابق التحويل.",
         [("sndok", "✅ أيوه"), ("sndno", "❌ لأ، هكتبه تاني")],
     )
