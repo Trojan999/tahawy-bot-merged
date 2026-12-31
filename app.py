@@ -1549,6 +1549,26 @@ def orders_by_phone(digits):
     return hits
 
 
+def site_orders_by_wallet(wallet):
+    """The site's orders paid from this wallet: (state, list).
+
+    New orders carry the wallet the customer will pay from, so the site can
+    answer "which order is this transfer for" by the number alone.
+    """
+    if not ORDER_API or not ORDER_TOKEN:
+        return None, []
+    try:
+        req = urllib.request.Request(ORDER_API + "/api/admin/orders?wallet=" + wallet,
+                                     headers={"x-admin-token": ORDER_TOKEN})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            j = json.loads(r.read().decode())
+        rows = j.get("orders") if isinstance(j.get("orders"), list) else []
+        return True, [o for o in rows if isinstance(o, dict)]
+    except Exception as e:
+        log("admin wallet lookup failed", mask_text(e, 120))
+        return None, []
+
+
 def order_answer(q):
     """What the admin gets for whatever he typed: (text, buttons or None).
 
@@ -1572,6 +1592,30 @@ def order_answer(q):
         rec = dict(orders.get(up) or {})
     if rec:
         return bot_order_card(up, rec), None
+
+    # A wallet number the customer pays from: the site keeps it on new orders,
+    # and the bot's own orders keep the customer's number. Ask both.
+    if re.fullmatch(r"01[0125]\d{8}", digits or ""):
+        state, site_hits = site_orders_by_wallet(digits)
+        bot_hits = orders_by_phone(digits)
+        total = len(site_hits) + len(bot_hits)
+        if total == 1:
+            if site_hits:
+                o = site_hits[0]
+                return site_order_card_admin(str(o.get("code") or ""), o), None
+            oid, r = bot_hits[0]
+            return bot_order_card(oid, r), None
+        if total > 1:
+            buttons = []
+            for o in site_hits[-3:]:
+                buttons.append((str(o.get("code") or "") + " — " + site_time_ar(o.get("createdAt")),
+                                "ord:" + str(o.get("code") or "")))
+            for oid, r in bot_hits[-2:]:
+                buttons.append((oid + " — " + str(r.get("ts") or ""), "ord:" + oid))
+            return ("لقيت " + str(total) + " طلب بالرقم ده، اختار:", buttons[-5:])
+        if state is None:
+            return "مش عارف اوصل للموقع دلوقتي. جرب تاني.", None
+        return ("مفيش طلب بالرقم " + digits + " لا على الموقع ولا في سجل البوت."), None
 
     if len(digits) >= 7:
         hits = orders_by_phone(digits)
@@ -1692,11 +1736,20 @@ def all_cb(c):
     d = c.data
     cid = c.message.chat.id
     if d.startswith("ord:") and uid == ADMIN:
-        # the pick-list a phone search sends back: one order per button
+        # the pick-list a search sends back: one order per button
         oid = d[4:]
+        bot.answer_callback_query(c.id)
+        if oid.upper().startswith("TH"):
+            state, rec = site_order_record(oid.upper())
+            if state is True:
+                bot.send_message(cid, site_order_card_admin(oid.upper(), rec or {}))
+            elif state is False:
+                bot.send_message(cid, "مفيش أوردر بالرقم " + oid + " على الموقع.")
+            else:
+                bot.send_message(cid, "مش عارف اوصل للموقع دلوقتي. جرب تاني.")
+            return
         with orders_lock:
             rec = dict(orders.get(oid) or {})
-        bot.answer_callback_query(c.id)
         bot.send_message(cid, bot_order_card(oid, rec) if rec else ("مفيش طلب بالرقم " + oid + " في السجل."))
         return
     if is_site_order(d):
