@@ -1906,7 +1906,7 @@ def all_cb(c):
         who = (getattr(c.from_user, "first_name", "") or "").strip() or "حد من الفريق"
         stopped = clear_site_nudge(code)
         bot.answer_callback_query(c.id, "تمام، الطلب معاك والتنبيه وقف" if stopped else "الطلب معاك")
-        stamp = "🤝 استلمها: " + who + " — " + clock_ar()
+        stamp = "🤝 استلمها: " + hesc(who) + " — " + hesc(clock_ar())
         try:
             base = c.message.text or ""
             if base:
@@ -2014,7 +2014,7 @@ def all_cb(c):
                 return
             claim_order(order_id, c.from_user.id, who)
             clear_pending_order(order_id)
-            stamp = "🤝 استلمها: " + who + " — " + clock_ar()
+            stamp = "🤝 استلمها: " + hesc(who) + " — " + hesc(clock_ar())
             try:
                 bot.answer_callback_query(c.id, "تمام، الطلب معاك والتنبيه وقف")
             except Exception:
@@ -2410,15 +2410,15 @@ def send_admin(uid):
     un = d.get("user")
     un_txt = "مفيش يوزر" if un is None or str(un) == "None" else "@" + str(un)
     cap = "🆕 طلب جديد 🆕\n"
-    cap += "🎮 الباقة: " + d["pkg"] + "\n"
-    cap += "👤 الاسم: " + str(d.get("name", "-")) + "\n"
-    cap += "🆔 اليوزر: " + un_txt + "\n"
-    cap += "🔢 ID: " + str(d.get("pubg", "-")) + "\n"
+    cap += "🎮 الباقة: " + hcode(d["pkg"]) + "\n"
+    cap += "👤 الاسم: " + hcode(d.get("name", "-")) + "\n"
+    cap += "🆔 اليوزر: " + hesc(un_txt) + "\n"
+    cap += "🔢 ID اللاعب: " + hcode(d.get("pubg", "-")) + "\n"
     if d.get("pending_name"):
-        cap += "🎮 الاسم في اللعبة: " + str(d["pending_name"]) + "\n"
-    cap += "💳 الدفع: " + d["method"] + "\n"
+        cap += "🎮 الاسم في اللعبة: " + hcode(d["pending_name"]) + "\n"
+    cap += "💳 الدفع: " + hcode(d["method"]) + "\n"
     if d["method"] == "cash":
-        cap += "📱 الرقم اللي حول منو: " + str(d.get("sender", "-")) + "\n"
+        cap += "📱 المحوّل من: " + hcode(d.get("sender", "-")) + "\n"
     m = types.InlineKeyboardMarkup()
     m.add(btn("✅ نعم تم الشحن", "confirm_" + str(uid)))
     m.add(btn("❌ رفض", "reject_" + str(uid)))
@@ -2428,11 +2428,11 @@ def send_admin(uid):
             state["admin_order_ids"].append(msg1.message_id)
         except: pass
     try:
-        msg2 = bot.send_photo(ADMIN, d["trans"], caption=cap, reply_markup=m)
+        msg2 = bot.send_photo(ADMIN, d["trans"], caption=cap, reply_markup=m, parse_mode="HTML")
         state["admin_order_ids"].append(msg2.message_id)
     except:
         try:
-            msg2 = bot.send_message(ADMIN, cap, reply_markup=m)
+            msg2 = bot.send_message(ADMIN, cap, reply_markup=m, parse_mode="HTML")
             state["admin_order_ids"].append(msg2.message_id)
         except: pass
     save_order_ids()
