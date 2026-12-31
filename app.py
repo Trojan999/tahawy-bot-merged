@@ -4881,7 +4881,7 @@ def finish_order(wa_id, s, sender, name=""):
         + (hesc(warn) + "\n" if warn else "")
         + "💳 الدفع: لم يتم إرسال الأموال — العميل بعت صورة تحويل بس\n"
         + "🆔 رقم الطلب: " + hcode(order_id) + "\n"
-        + "🎮 الباقة: " + hesc(PRODUCT_LABEL.get(s['pkg'], s['pkg'])) + "\n"
+        + "🎮 الباقة: " + hcode(PRODUCT_LABEL.get(s['pkg'], s['pkg'])) + "\n"
         + "💰 السعر: " + hcode(PRICE[s['pkg']]) + " جنيه\n"
         + "🔢 ID اللاعب: " + hcode(s['pubg']) + "\n"
         + "📱 الرقم اللي حوّل منه: " + hcode(sender) + "\n"
@@ -4890,15 +4890,15 @@ def finish_order(wa_id, s, sender, name=""):
     # No empty label on the card: a line with nothing in it is noise on a
     # card he reads on a phone.
     if str(s.get("name") or "").strip():
-        summary += "\n👤 الاسم: " + str(s["name"]).strip()
+        summary += "\n👤 الاسم: " + hcode(str(s["name"]).strip())
     if s.get("pending_name"):
-        summary += "\n🎮 الاسم في اللعبة: " + str(s["pending_name"])
+        summary += "\n🎮 الاسم في اللعبة: " + hcode(str(s["pending_name"]))
     if is_test_number(wa_id):
         summary += "\n🧪 طلب تجريبي — رقم المالك: تم تخطي تأكيد الـ ID ومطابقة المبلغ"
     else:
         if WA_CONFIRM_ID:
             if s.get("id_confirmed"):
-                summary += ("\n✅ العميل أكّد الاسم: " + str(s["pending_name"])) if s.get("pending_name") else "\n✅ العميل أكّد الـ ID بنفسه"
+                summary += ("\n✅ العميل أكّد الاسم: " + hcode(str(s["pending_name"]))) if s.get("pending_name") else "\n✅ العميل أكّد الـ ID بنفسه"
             else:
                 summary += "\n⚠️ الـ ID مش متأكد من العميل"
         if WA_RECEIPT_OCR and receipt_ocr is not None:
@@ -4910,17 +4910,17 @@ def finish_order(wa_id, s, sender, name=""):
             if seen_amount is None:
                 summary += "\n⚠️ المبلغ غير مقروء من الاسكرين — راجع التحويل"
             elif price is not None and int(seen_amount) == int(price):
-                summary += ("\n📷 الصورة بتقول " + str(seen_amount)
+                summary += ("\n📷 الصورة بتقول " + hcode(seen_amount)
                             + " جنيه — مطابق للطلب، ومش تأكيد دفع")
             else:
-                summary += ("\n⚠️ الصورة بتقول " + str(seen_amount)
-                            + " جنيه والطلب " + str(price) + " جنيه — راجع التحويل")
+                summary += ("\n⚠️ الصورة بتقول " + hcode(seen_amount)
+                            + " جنيه والطلب " + hcode(price) + " جنيه — راجع التحويل")
             seen_pkg = s.get("ocr_package")
             # A package that is not in the price list is a misread, and a
             # misread must stay silent rather than accuse the customer.
             if seen_pkg and seen_pkg in PRICE and seen_pkg != s.get("pkg"):
-                summary += ("\n⚠️ الباقة في الاسكرين " + str(seen_pkg)
-                            + " والطلب " + str(s.get("pkg")))
+                summary += ("\n⚠️ الباقة في الاسكرين " + hcode(seen_pkg)
+                            + " والطلب " + hcode(s.get("pkg")))
     with wa_orders_lock:
         wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
     paid = s.get("amount") if s.get("amount") is not None else PRICE[s["pkg"]]
