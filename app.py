@@ -1291,6 +1291,12 @@ def _panel_edit_in_place(text_prefix="لوحة تحكم البوت", visible_sta
                                      reply_markup=admin_panel_markup(), parse_mode="HTML")
         except Exception as e:
             if "not modified" in str(e).lower():
+                # The panel already says exactly this. Telegram refusing an
+                # identical edit is the edit landing, not a failure: it is
+                # counted and logged so a redraw is never silent.
+                PANEL_WRITES["edit"] += 1
+                print("panel edit: no change", (text_prefix or "").split("\n")[0][:60],
+                      "msg", mid, flush=True)
                 return True
             log("panel edit refused, sending a fresh panel:", repr(e)[:120])
             return False
@@ -5574,9 +5580,13 @@ def panel_probe():
             # Never leave the process pointing at an id that is not the panel.
             state["panel_msg_id"] = before
             after = before
+    edits = PANEL_WRITES["edit"] - counts["edit"]
+    sends = PANEL_WRITES["send"] - counts["send"]
+    note = ""
+    if ok and not edits and not sends:
+        note = "the panel already said exactly this: telegram refused an identical edit"
     return {"ok": bool(ok), "broke": broke, "before": before, "after": after,
-            "edits": PANEL_WRITES["edit"] - counts["edit"],
-            "sends": PANEL_WRITES["send"] - counts["send"],
+            "edits": edits, "sends": sends, "note": note,
             "pinned": _pinned_message_id()}
 
 
