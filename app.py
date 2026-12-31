@@ -482,6 +482,12 @@ def record_order(order_id, pkg="", pubg="", wa_id="", amount=None):
         rec["key"] = str(wa_id or "")[:24]
         rec["paid_at"] = int(time.time())
     save_orders_file()
+    # The panel is the copy that survives a restart onto a fresh container: the
+    # disk file goes with the container, the pinned message does not.
+    try:
+        save_state_now()
+    except Exception as e:
+        rlog("panel save after a new order failed:", str(order_id), repr(e)[:120])
 
 
 # ---------------------------------------------------------------- customers
@@ -855,6 +861,10 @@ def set_order_status(order_id, status):
         rec = orders.setdefault(order_id, {})
         rec["status"] = status
     save_orders_file()
+    try:
+        save_state_now()
+    except Exception as e:
+        rlog("panel save after a status change failed:", str(order_id), repr(e)[:120])
 
 
 def state_payload(level=0):
@@ -6053,6 +6063,17 @@ def panel_probe():
             "pinned": _pinned_message_id()}
 
 
+# One pixel, enough to carry a caption through the photo path.
+TINY_JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a"
+    "HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPDIzNP/AABEIAAEAAQMBIgACEQEDEQH/xAAfAAAB"
+    "BQEBAQEBAQAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFB"
+    "BhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RV"
+    "VldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrC"
+    "w8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/aAAwDAQACEQMRAD8A/v4oooo/"
+    "/9k=")
+
+
 @app.get("/card-probe")
 def card_probe():
     """Send one clearly-marked test card into the admin chat, for a look at it.
@@ -6125,6 +6146,11 @@ def nudge_test():
         register_pending_order(oid, key)
     except Exception as e:
         rlog("nudge test: could not register", repr(e)[:120])
+    save_orders_file()
+    try:
+        save_state_now()
+    except Exception as e:
+        rlog("nudge test: panel save failed", repr(e)[:120])
     return {"ok": True, "order": oid,
             "card": card_text_from_record(oid, orders.get(oid) or {})}
 
