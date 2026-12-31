@@ -1578,7 +1578,7 @@ def copy_number_buttons(markup, player_id=None, wallet=None):
     """The row of copy buttons under a card, when the numbers are known."""
     row = []
     if player_id:
-        row.append(CopyButton("📋 نسخ رقم اللاعب", copy_text=player_id))
+        row.append(CopyButton("📋 نسخ ID اللاعب", copy_text=player_id))
     if wallet:
         row.append(CopyButton("📋 نسخ رقم المحوّل", copy_text=wallet))
     if not row:
