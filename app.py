@@ -5846,10 +5846,13 @@ def nudge_test():
         return {"ok": True, "removed": oid}
     oid = "T" + time.strftime("%H%M%S")
     key = TG_PREFIX + str(ADMIN)
+    nm = (request.args.get("name") or "").strip()
     with orders_lock:
         orders[oid] = {"status": "open", "pkg": "30UC", "pubg": "570980785",
                        "wa": mask(key), "amount": 40, "ts": time.strftime("%H:%M"),
                        "key": key, "paid_at": int(time.time())}
+        if nm:
+            orders[oid]["pname"] = nm[:40]
     try:
         register_pending_order(oid, key)
     except Exception as e:
