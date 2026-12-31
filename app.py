@@ -1909,9 +1909,12 @@ def all_cb(c):
         stamp = "🤝 استلمها: " + hesc(who) + " — " + hesc(clock_ar())
         try:
             base = c.message.text or ""
+            after = types.InlineKeyboardMarkup()
+            after.add(btn("✅ تم الشحن", "d:" + code), btn("❌ رفض", "r:" + code))
+            after = copy_number_buttons(after, None, None)
             if base:
                 bot.edit_message_text((base + "\n\n" + stamp)[:4096], cid, c.message.message_id,
-                                      reply_markup=c.message.reply_markup, parse_mode="HTML")
+                                      reply_markup=after, parse_mode="HTML")
             else:
                 bot.send_message(cid, stamp)
         except Exception as e:
@@ -2030,12 +2033,13 @@ def all_cb(c):
                 base = None
             if mid and base:
                 try:
+                    after_markup = order_card_markup(order_id, taken=True)
                     if getattr(c.message, "caption", None) is not None:
                         bot.edit_message_caption((base + "\n\n" + stamp)[:1024], ADMIN, mid,
-                                                 reply_markup=c.message.reply_markup, parse_mode="HTML")
+                                                 reply_markup=after_markup, parse_mode="HTML")
                     else:
                         bot.edit_message_text((base + "\n\n" + stamp)[:4096], ADMIN, mid,
-                                              reply_markup=c.message.reply_markup, parse_mode="HTML")
+                                              reply_markup=after_markup, parse_mode="HTML")
                     marked = True
                 except Exception as e:
                     print("take stamp failed", mask_text(e, 120))
@@ -2657,7 +2661,7 @@ def note_nudge(order_id, outcome, mid=None, err=""):
         print("nudge", order_id, outcome, mid, str(err)[:120], flush=True)
 
 
-def order_card_markup(order_id, wa_id=None):
+def order_card_markup(order_id, wa_id=None, taken=False):
     """The buttons an order carries: act on it, stop its alerts, see the queue.
 
     Built from the order number alone, never from the customer's contact. The
@@ -2672,8 +2676,10 @@ def order_card_markup(order_id, wa_id=None):
         return queue_wait_button(None)
     markup = types.InlineKeyboardMarkup()
     # One button for «I have it»: taking the order and stopping its alerts are
-    # the same act, and whoever presses is named on the card.
-    markup.add(btn("🤝 استلمت — وقّف التنبيه", f"wa:take:{order_id}"))
+    # the same act, and whoever presses is named on the card. Once it is taken
+    # the button goes, so the card shows only what is left to do.
+    if not taken:
+        markup.add(btn("🤝 استلمت — وقّف التنبيه", f"wa:take:{order_id}"))
     markup.add(btn("✅ نعم تم الشحن", f"wa:ok:{order_id}"),
                btn("❌ رفض", f"wa:no:{order_id}"))
     # The numbers on the card copy on a tap, like the numbers in its text.
