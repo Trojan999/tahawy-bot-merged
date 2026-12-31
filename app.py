@@ -2720,7 +2720,8 @@ def card_text_from_record(order_id, rec):
             "🎮 الباقة: " + hcode(PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-"))) + "\n"
             "💰 السعر: " + hcode(rec.get("amount") or "-") + " جنيه\n"
             "🔢 ID اللاعب: " + hcode(rec.get("pubg") or "-") + "\n"
-            "📱 المحوّل من: " + hcode(phone))
+            + ("💬 حساب التيليجرام: " + hcode(tg_chat_id(key) or key) + "\n"
+               if is_tg(key) else "📱 المحوّل من: " + hcode(phone) + "\n"))
 
 
 def repost_card(order_id, body, proof=None, ptype="image/jpeg", proof_file=None, wa_id=None):
