@@ -6106,8 +6106,28 @@ def card_probe():
         markup = types.InlineKeyboardMarkup()
         markup.add(btn("✅ تم الشحن", "d:" + code), btn("❌ رفض", "r:" + code))
     markup = copy_number_buttons(markup, rec.get("playerId"), rec.get("walletNumber"))
+    if (request.args.get("photo") or "") == "1":
+        # The same card sent the way an order with a transfer photo goes out:
+        # as a caption on _send_admin_photo. Telegram echoes the caption with
+        # the entities it parsed, so "the tags printed literally" is answerable
+        # from here: code entities mean formatted, none means printed raw.
+        try:
+            msg = _send_admin_photo(prefix + body, TINY_JPEG, "image/jpeg", markup,
+                                    order_id=code)
+        except Exception as e:
+            return {"ok": False, "error": repr(e)[:160]}, 500
+        cap = getattr(msg, "caption", None) or ""
+        ents = getattr(msg, "caption_entities", None) or []
+        kinds = [getattr(e, "type", None) for e in ents]
+        return {"ok": msg is not None, "kind": "photo", "code": code,
+                "mid": getattr(msg, "message_id", None),
+                "caption": cap,
+                "caption_entity_types": kinds,
+                "caption_code_entities": kinds.count("code"),
+                "caption_has_literal_tags": ("<code>" in cap or "</code>" in cap),
+                "sent_caption": prefix + body}
     try:
-        msg = _send_card_html(ADMIN, prefix + body, None, markup)
+        msg = _send_card_html(ADMIN, prefix + body, None, markup, order_id=code)
     except Exception as e:
         return {"ok": False, "error": repr(e)[:160]}, 500
     return {"ok": True, "kind": kind, "code": code,
