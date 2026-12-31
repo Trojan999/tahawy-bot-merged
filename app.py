@@ -1121,6 +1121,11 @@ def admin_panel_markup():
 
 PANEL_LOCK = threading.RLock()
 
+# How redraws land: an edit leaves the chat alone, a send is the fallback that
+# puts a fresh message and a pin back. Both are counted for /health, so a
+# redraw that quietly stopped editing is visible from outside.
+PANEL_WRITES = {"edit": 0, "send": 0}
+
 # What the panel message says above its buttons. The store's announcement is a
 # button row of its own, so this is only a heading - and the place the state
 # carrier rides, which is what a restart reads the panel back from.
@@ -1258,7 +1263,64 @@ def _compose_panel(text_prefix, level):
     return html.escape(PANEL_HEADER, quote=False) + carrier_encode(pack_state(state_payload(level)))
 
 
+def _panel_edit_in_place(text_prefix="لوحة تحكم البوت", visible_state=False):
+    """Redraw the panel where it stands: one edit, no new message, no pin line.
+
+    Every redraw used to send a fresh message and pin it, so Telegram wrote a
+    "pinned message" service line in the admin chat each time - sixteen in one
+    day. The panel is the state of record, so this returns True only when the
+    edit landed AND the state carrier came back from Telegram unchanged.
+    Anything else falls through to the send-and-pin path below, which is the one
+    that verifies a brand new message: a redraw must never leave no panel.
+    """
+    mid = state.get("panel_msg_id")
+    editor = getattr(bot, "edit_message_text", None)
+    if not mid or editor is None or visible_state:
+        return False
+    text = None
+    for level in (0, 1, 2, 3):
+        candidate = _compose_panel(text_prefix, level)
+        if len(candidate) <= PANEL_CHAR_BUDGET:
+            text = candidate
+            break
+    if text is None:
+        text = html.escape(PANEL_HEADER, quote=False) + carrier_encode(pack_state(min_state_payload()))
+    with PANEL_LOCK:
+        try:
+            msg = _call_with_timeout(editor, text=text, chat_id=ADMIN, message_id=int(mid),
+                                     reply_markup=admin_panel_markup(), parse_mode="HTML")
+        except Exception as e:
+            if "not modified" in str(e).lower():
+                return True
+            log("panel edit refused, sending a fresh panel:", repr(e)[:120])
+            return False
+    got = carrier_decode(getattr(msg, "text", "") or "")
+    if got is None:
+        # Telegram did not hand the carrier back on the edit, so the panel
+        # cannot be trusted as the state of record: send the one that verifies.
+        log("panel edit lost the carrier - sending a fresh panel")
+        return False
+    PANEL_WRITES["edit"] += 1
+    try:
+        LAST_FACE["line"] = panel_face_line()
+    except Exception:
+        pass
+    # The edited message has to stay the pinned one, or the next boot reads a
+    # different message back. A pin of a message already pinned writes no line.
+    if _pinned_message_id() != int(mid):
+        try:
+            _call_with_timeout(bot.pin_chat_message, ADMIN, int(mid), disable_notification=True)
+        except Exception as e:
+            log("panel re-pin failed", repr(e)[:120])
+    print("panel edited in place:", (text_prefix or "").split("\n")[0][:60], "msg", mid, flush=True)
+    return True
+
+
 def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت", visible_state=False):
+    # Edit the panel where it is; only a refused edit falls through to the
+    # send-and-pin path, which is what leaves a "pinned message" line behind.
+    if _panel_edit_in_place(text_prefix, visible_state):
+        return True
     # Snapshot before the send: the old panels are deleted only after the new
     # one exists and is pinned, so a failed send can never leave none behind.
     old_ids = _panel_ids_snapshot()
@@ -1337,6 +1399,7 @@ def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت", visible
     except Exception:
         pass
     save_panel_ids()
+    PANEL_WRITES["send"] += 1
     # One line per redraw, flushed: the panel is the state of record, so a
     # redraw must be visible from outside the admin chat.
     print("panel redrawn:", (text_prefix or "").split("\n")[0][:60], "msg", msg.message_id, flush=True)
@@ -5280,6 +5343,11 @@ def health():
         # read at all. Zero waiting while the site has open orders means the
         # poll is not reading them.
         "site_nudges": site_nudge_summary(),
+        # How the panel is written: an edit in place (no pin line) or a fresh
+        # send and pin. The message id is the one a restart reads the state from.
+        "panel": {"msg": state.get("panel_msg_id"),
+                  "edits": PANEL_WRITES["edit"],
+                  "sends": PANEL_WRITES["send"]},
         # and the read itself, proved here: true/false is the site answering,
         # null means it could not be read at all
         "quiet_alert_site_readable": quiet_site_probe(),
@@ -5473,6 +5541,43 @@ def nudge_probe():
             "registered_now": registered, "site_pending": site_items,
             "bot_pending": bot_items, "due": due, "test": test,
             "nudge_log": log_tail, "closure": str(get_closure_status()[0])}
+
+
+@app.get("/panel-probe")
+def panel_probe():
+    """Prove on the deployed service how a panel redraw lands.
+
+    Guarded like /lookup-probe. A plain call redraws once and reports whether it
+    was an edit in place or a fresh send. With break=1 the redraw is started from
+    a message id that cannot exist, so the edit is refused and the fallback path
+    runs - the one that has to leave a panel behind. The real panel is only
+    replaced the way a normal redraw replaces it.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"panel-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    before = state.get("panel_msg_id")
+    counts = dict(PANEL_WRITES)
+    broke = (request.args.get("break") or "") == "1"
+    ok = False
+    if broke:
+        # A message id that cannot be the panel: the edit is refused exactly as
+        # it is when the panel was deleted by hand.
+        state["panel_msg_id"] = 1
+    try:
+        ok = send_admin_panel("لوحة التحكم")
+    finally:
+        after = state.get("panel_msg_id")
+        if broke and (not ok or after in (None, 1)):
+            # Never leave the process pointing at an id that is not the panel.
+            state["panel_msg_id"] = before
+            after = before
+    return {"ok": bool(ok), "broke": broke, "before": before, "after": after,
+            "edits": PANEL_WRITES["edit"] - counts["edit"],
+            "sends": PANEL_WRITES["send"] - counts["send"],
+            "pinned": _pinned_message_id()}
 
 
 @app.get("/webhook")
