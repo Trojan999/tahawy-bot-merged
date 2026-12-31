@@ -1900,12 +1900,23 @@ def all_cb(c):
                          parse_mode="HTML" if rec else None)
         return
     if d.startswith("sth:") and uid == ADMIN:
-        # the stop button on a site order's alert line
+        # the take button on a site order's alert: the alerts stop and the name
+        # of whoever took it goes on the message he pressed.
         code = d[4:].upper()
-        bot.answer_callback_query(c.id)
+        who = (getattr(c.from_user, "first_name", "") or "").strip() or "حد من الفريق"
         stopped = clear_site_nudge(code)
-        bot.send_message(cid, ("👀 تمام — وقفت تنبيهات " + code + ". الأوردر لسه مستني قرارك.")
-                         if stopped else ("مفيش تنبيه شغال على " + code + "."))
+        bot.answer_callback_query(c.id, "تمام، الطلب معاك والتنبيه وقف" if stopped else "الطلب معاك")
+        stamp = "🤝 استلمها: " + who + " — " + clock_ar()
+        try:
+            base = c.message.text or ""
+            if base:
+                bot.edit_message_text((base + "\n\n" + stamp)[:4096], cid, c.message.message_id,
+                                      reply_markup=c.message.reply_markup, parse_mode="HTML")
+            else:
+                bot.send_message(cid, stamp)
+        except Exception as e:
+            print("site take stamp failed", mask_text(e, 120))
+            bot.send_message(cid, stamp)
         return
     if is_site_order(d):
         if uid != ADMIN:
@@ -2003,9 +2014,43 @@ def all_cb(c):
                 return
             claim_order(order_id, c.from_user.id, who)
             clear_pending_order(order_id)
+            stamp = "🤝 استلمها: " + who + " — " + clock_ar()
             try:
-                bot.answer_callback_query(c.id, "تمام، الطلب معاك")
-                bot.send_message(ADMIN, "🙋 الطلب " + str(order_id) + " ماسكه: " + who)
+                bot.answer_callback_query(c.id, "تمام، الطلب معاك والتنبيه وقف")
+            except Exception:
+                pass
+            # The name and the time go on the card itself, so the chat shows
+            # who is on the order without anyone asking.
+            marked = False
+            mid = getattr(getattr(c, "message", None), "message_id", None)
+            base = None
+            try:
+                base = c.message.caption if getattr(c.message, "caption", None) is not None else (c.message.text or "")
+            except Exception:
+                base = None
+            if mid and base:
+                try:
+                    if getattr(c.message, "caption", None) is not None:
+                        bot.edit_message_caption((base + "\n\n" + stamp)[:1024], ADMIN, mid,
+                                                 reply_markup=c.message.reply_markup, parse_mode="HTML")
+                    else:
+                        bot.edit_message_text((base + "\n\n" + stamp)[:4096], ADMIN, mid,
+                                              reply_markup=c.message.reply_markup, parse_mode="HTML")
+                    marked = True
+                except Exception as e:
+                    print("take stamp failed", mask_text(e, 120))
+            if not marked:
+                card_mid = card_msg_of(order_id)
+                if card_mid and card_mid != mid:
+                    try:
+                        bot.send_message(ADMIN, stamp, reply_to_message_id=card_mid,
+                                         allow_sending_without_reply=True)
+                        marked = True
+                    except Exception as e:
+                        print("take stamp reply failed", mask_text(e, 120))
+            try:
+                bot.send_message(ADMIN, ("🤝 الطلب " + str(order_id) + " ماسكه: " + who
+                                         + " — والتنبيه وقف" + ("" if marked else " (مقدرتش أكتبها على الكارت)")))
             except Exception:
                 pass
             return
@@ -2626,10 +2671,11 @@ def order_card_markup(order_id, wa_id=None):
     if not order_id:
         return queue_wait_button(None)
     markup = types.InlineKeyboardMarkup()
-    markup.add(btn("🙋 استلمت", f"wa:take:{order_id}"))
+    # One button for «I have it»: taking the order and stopping its alerts are
+    # the same act, and whoever presses is named on the card.
+    markup.add(btn("🤝 استلمت — وقّف التنبيه", f"wa:take:{order_id}"))
     markup.add(btn("✅ نعم تم الشحن", f"wa:ok:{order_id}"),
                btn("❌ رفض", f"wa:no:{order_id}"))
-    markup.add(btn("👀 شفت — وقّف التنبيه", f"wa:seen:{order_id}"))
     # The numbers on the card copy on a tap, like the numbers in its text.
     with orders_lock:
         rec = dict(orders.get(str(order_id)) or {})
@@ -2671,7 +2717,7 @@ def order_buttons_check():
         return "no buttons"
     if any((not d) or len(str(d).encode()) > 64 for d in data):
         return "callback data over 64 bytes"
-    for need in ("wa:ok:", "wa:no:", "wa:seen:"):
+    for need in ("wa:ok:", "wa:no:", "wa:take:"):
         if not any(str(d).startswith(need) for d in data):
             return "missing " + need
     return "ok"
@@ -3342,7 +3388,7 @@ def clear_site_nudge(code):
 def site_nudge_markup(code):
     markup = types.InlineKeyboardMarkup()
     markup.add(btn("✅ تم الشحن", "d:" + code), btn("❌ رفض", "r:" + code))
-    markup.add(btn("👀 شفت — وقّف التنبيه", "sth:" + code))
+    markup.add(btn("🤝 استلمت — وقّف التنبيه", "sth:" + code))
     return markup
 
 
