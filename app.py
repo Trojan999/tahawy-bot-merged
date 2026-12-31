@@ -3951,7 +3951,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-31 bot card = site card shape; orders survive restart; last_card in health"
+BUILD_MARKER = "2026-12-31 card = site shape, panel save on every order, caption entity probe"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -6153,6 +6153,49 @@ def nudge_test():
         rlog("nudge test: panel save failed", repr(e)[:120])
     return {"ok": True, "order": oid,
             "card": card_text_from_record(oid, orders.get(oid) or {})}
+
+
+@app.get("/order-restore")
+def order_restore():
+    """Put one order record back into the register, for a card that outlived it.
+
+    Guarded like every other probe. Only the fields the card itself carries are
+    accepted; the record is written to the panel at once, so the restored order
+    is durable from the moment it exists.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"order-restore", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    oid = (request.args.get("code") or "").strip().upper()
+    if not oid:
+        return {"ok": False, "error": "code"}, 400
+    key = (request.args.get("wa") or "").strip()
+    amount = request.args.get("amount")
+    with orders_lock:
+        rec = orders.setdefault(oid, {})
+        rec["status"] = (request.args.get("status") or "open").strip()
+        rec["pkg"] = (request.args.get("pkg") or "").strip()
+        rec["pubg"] = (request.args.get("pubg") or "").strip()
+        rec["wa"] = mask(key) if key else rec.get("wa", "")
+        rec["key"] = key[:24]
+        try:
+            rec["amount"] = int(amount) if amount not in (None, "") else rec.get("amount")
+        except ValueError:
+            pass
+        rec["ts"] = (request.args.get("ts") or time.strftime("%H:%M")).strip()
+        rec["paid_at"] = int(rec.get("paid_at") or time.time())
+        if request.args.get("name"):
+            rec["pname"] = request.args.get("name").strip()[:40]
+        if (request.args.get("pending") or "") == "1":
+            register_pending_order(oid, key)
+    save_orders_file()
+    try:
+        save_state_now()
+    except Exception as e:
+        rlog("panel save after a restore failed:", str(oid), repr(e)[:120])
+    return {"ok": True, "order": oid, "card": card_text_from_record(oid, dict(orders.get(oid) or {}))}
 
 
 @app.get("/webhook")
