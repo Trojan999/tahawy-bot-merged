@@ -1712,6 +1712,9 @@ def forward_site_press(c):
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             json.loads(r.read().decode())
+        # The decision is on the site now, so the alerts stop with it instead of
+        # waiting for the next poll to notice.
+        clear_site_nudge(code)
     except Exception as e:
         print("site press failed:", e)
         bot.answer_callback_query(c.id, "مش عارف اوصل للموقع دلوقتي. جرب تاني.", show_alert=True)
@@ -1751,6 +1754,14 @@ def all_cb(c):
         with orders_lock:
             rec = dict(orders.get(oid) or {})
         bot.send_message(cid, bot_order_card(oid, rec) if rec else ("مفيش طلب بالرقم " + oid + " في السجل."))
+        return
+    if d.startswith("sth:") and uid == ADMIN:
+        # the stop button on a site order's alert line
+        code = d[4:].upper()
+        bot.answer_callback_query(c.id)
+        stopped = clear_site_nudge(code)
+        bot.send_message(cid, ("👀 تمام — وقفت تنبيهات " + code + ". الأوردر لسه مستني قرارك.")
+                         if stopped else ("مفيش تنبيه شغال على " + code + "."))
         return
     if is_site_order(d):
         if uid != ADMIN:
@@ -3006,6 +3017,205 @@ def tick_reminders(now=None):
                 r["last"] = now
                 if r["sent"] >= len(NUDGE_AT_MINUTES):
                     r["done"] = True
+
+
+# ---- the same alert for the site's own orders -----------------------------
+# A site order (TH-) never reached this list: its card is posted by the mini app,
+# not by this process, so an order could sit for days with nobody reminded. The
+# site is asked once a minute for the orders it still has open, and each one is
+# put on the same clock as the bot's own: one line a minute, from the first
+# minute to the thirtieth, then silence. One entry per code, so a tick that
+# lands twice - or a restart - cannot repeat a line for the same order.
+site_pending = {}
+site_pending_lock = threading.Lock()
+SITE_OPEN_STATUSES = ("received", "processing")
+_SITE_NUDGE_READ = {"ok": None, "at": 0.0, "error": ""}
+# The first read of a process is a resume: an order that was already waiting
+# when the process started keeps the count its own clock gives it, so a deploy
+# never fires the whole series at once. An order that arrives after that first
+# read starts at the first mark and gets the full series.
+_SITE_NUDGE_RESUMED = {"done": False}
+
+
+def site_orders_all():
+    """(state, rows) the site's orders. None means the site could not be asked."""
+    global _SITE_NUDGE_READ
+    if not ORDER_API or not ORDER_TOKEN:
+        _SITE_NUDGE_READ = {"ok": None, "at": time.time(), "error": "not configured"}
+        return None, []
+    try:
+        req = urllib.request.Request(
+            ORDER_API + "/api/admin/orders",
+            headers={"x-admin-token": ORDER_TOKEN, "accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            payload = json.loads(r.read().decode())
+    except Exception as e:
+        _SITE_NUDGE_READ = {"ok": False, "at": time.time(),
+                            "error": type(e).__name__ + ": " + str(e)[:120]}
+        log("site nudges: site orders unreadable", mask_text(e, 120))
+        return None, []
+    rows = payload.get("orders") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        _SITE_NUDGE_READ = {"ok": False, "at": time.time(), "error": "no orders list"}
+        return None, []
+    _SITE_NUDGE_READ = {"ok": True, "at": time.time(), "error": ""}
+    return True, [o for o in rows if isinstance(o, dict)]
+
+
+def site_order_ts(rec):
+    """When the order was placed, as a unix time. The site stores UTC."""
+    raw = str((rec or {}).get("createdAt") or "")
+    try:
+        when = datetime.strptime(raw[:19], "%Y-%m-%dT%H:%M:%S")
+    except Exception:
+        return 0
+    return int(when.replace(tzinfo=zoneinfo.ZoneInfo("UTC")).timestamp())
+
+
+def site_order_marks_passed(created_ts, now):
+    """How many one-minute marks an order has already passed."""
+    waited = max(0, int(now) - int(created_ts or now))
+    passed = 0
+    for minutes in NUDGE_AT_MINUTES:
+        if waited >= minutes * 60:
+            passed += 1
+        else:
+            break
+    return passed
+
+
+def register_site_nudge(code, rec, now=None, resume=None):
+    """Put one open site order on the alert clock. True when it is new to it."""
+    now = time.time() if now is None else now
+    code = str(code or "").upper()
+    status = str((rec or {}).get("status") or "").lower()
+    if not code or status not in SITE_OPEN_STATUSES:
+        return False
+    if resume is None:
+        resume = not _SITE_NUDGE_RESUMED["done"]
+    since = int(site_order_ts(rec) or now)
+    if since > now:
+        since = int(now)
+    passed = site_order_marks_passed(since, now)
+    # A resumed order keeps the count its clock gives it; a new one starts at
+    # the first mark. Either way an order past the thirtieth mark is silent.
+    sent_from = passed if resume else 0
+    if passed >= len(NUDGE_AT_MINUTES):
+        sent_from = len(NUDGE_AT_MINUTES)
+    with site_pending_lock:
+        if code in site_pending:
+            return False
+        # An order already past the thirtieth mark keeps its place in the list
+        # but stays silent: the series is not fired at once because the process
+        # was restarted, and the list still drops it when it is settled.
+        site_pending[code] = {"since": since, "last": now, "sent": sent_from,
+                              "done": sent_from >= len(NUDGE_AT_MINUTES),
+                              "pkg": str((rec or {}).get("packageTitle")
+                                         or (rec or {}).get("packageId") or "-")}
+    return True
+
+
+def clear_site_nudge(code):
+    with site_pending_lock:
+        return site_pending.pop(str(code or "").upper(), None) is not None
+
+
+def site_nudge_markup(code):
+    markup = types.InlineKeyboardMarkup()
+    markup.add(btn("✅ تم الشحن", "d:" + code), btn("❌ رفض", "r:" + code))
+    markup.add(btn("👀 شفت — وقّف التنبيه", "sth:" + code))
+    return markup
+
+
+def send_site_nudge(code, pkg, minutes):
+    """One line about a site order, carrying the buttons that settle it."""
+    last = minutes >= NUDGE_AT_MINUTES[-1]
+    text = nudge_text(code, pkg, minutes, last)
+    markup = site_nudge_markup(code)
+    try:
+        msg = bot.send_message(ADMIN, text, reply_markup=markup)
+    except Exception as e:
+        note_nudge(code, "site send failed", None, repr(e))
+        return False
+    mid = getattr(msg, "message_id", None)
+    note_nudge(code, "site", mid)
+    if getattr(msg, "reply_markup", None) is None:
+        put_order_buttons(mid, markup, code)
+    return True
+
+
+def tick_site_nudges(now=None):
+    """One pass: read the site's open orders, then fire what is due."""
+    now = time.time() if now is None else now
+    first_read = not _SITE_NUDGE_RESUMED["done"]
+    state_, rows = site_orders_all()
+    open_rows = {}
+    if state_ is True:
+        for o in rows:
+            code = str(o.get("code") or "").upper()
+            if not code:
+                continue
+            if str(o.get("status") or "").lower() not in SITE_OPEN_STATUSES:
+                # Shipped or rejected: the alerts stop with the decision.
+                clear_site_nudge(code)
+                continue
+            open_rows[code] = o
+            register_site_nudge(code, o, now, resume=first_read)
+        _SITE_NUDGE_RESUMED["done"] = True
+    try:
+        closed = get_closure_status()[0]
+    except Exception:
+        closed = False
+    with site_pending_lock:
+        items = [(c, dict(r)) for c, r in site_pending.items()]
+    fired = 0
+    for code, rec in items:
+        sent = int(rec.get("sent") or 0)
+        if sent >= len(NUDGE_AT_MINUTES):
+            continue
+        if state_ is True and code not in open_rows:
+            # The site no longer lists it open: settled somewhere else.
+            clear_site_nudge(code)
+            continue
+        if now - int(rec.get("since") or now) < NUDGE_AT_MINUTES[sent] * 60:
+            continue
+        if closed:
+            # Outside opening hours nothing is sent and nothing is counted, so
+            # the first line still arrives when the shop opens.
+            continue
+        send_site_nudge(code, rec.get("pkg") or "-", NUDGE_AT_MINUTES[sent])
+        fired += 1
+        with site_pending_lock:
+            r = site_pending.get(code)
+            if r is not None:
+                r["sent"] = sent + 1
+                r["last"] = now
+                if r["sent"] >= len(NUDGE_AT_MINUTES):
+                    r["done"] = True
+    return fired
+
+
+def site_nudge_summary():
+    """For /health: what the site's alert list holds, and whether it can be read."""
+    with site_pending_lock:
+        items = list(site_pending.values())
+    return {"orders": len(items),
+            "firing": sum(1 for r in items
+                          if int(r.get("sent") or 0) < len(NUDGE_AT_MINUTES)),
+            "read": _SITE_NUDGE_READ["ok"],
+            "error": _SITE_NUDGE_READ["error"],
+            "age_s": (int(time.time() - _SITE_NUDGE_READ["at"])
+                      if _SITE_NUDGE_READ["at"] else None)}
+
+
+def site_nudge_loop():
+    tick = threading.Event()
+    while True:
+        tick.wait(60)
+        try:
+            tick_site_nudges()
+        except Exception as e:
+            print("site nudge loop error", mask_text(e))
 
 
 # ---- quiet alert ----------------------------------------------------------
@@ -5065,6 +5275,11 @@ def health():
         # Whether the quiet alert can see the site's orders: the shop is not
         # quiet while the mini app is taking orders.
         "quiet_alert_counts_site_orders": bool(ORDER_API and ORDER_TOKEN),
+        # The site's own orders on the same alert clock as the bot's: how many
+        # are waiting, how many can still fire, and whether the site could be
+        # read at all. Zero waiting while the site has open orders means the
+        # poll is not reading them.
+        "site_nudges": site_nudge_summary(),
         # and the read itself, proved here: true/false is the site answering,
         # null means it could not be read at all
         "quiet_alert_site_readable": quiet_site_probe(),
@@ -5196,6 +5411,68 @@ def order_probe():
         return {"ok": False, "error": repr(e)[:160]}, 500
     return {"ok": True, "q": q, "text": text,
             "buttons": [b[0] for b in (buttons or [])]}
+
+
+@app.get("/nudge-probe")
+def nudge_probe():
+    """Prove on the deployed service that the site's orders are on the alert clock.
+
+    Guarded like /lookup-probe: a token derived from APP_SECRET. It reads the
+    site the same way the minute loop does, registers what is open, and reports
+    what the next line would be - without sending it. With send=1 it also sends
+    one marked test line through the real send path, so the message, its buttons
+    and the log are proved on the live bot.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"nudge-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    now = time.time()
+    site_state, rows = site_orders_all()
+    registered = []
+    if site_state is True:
+        for o in rows:
+            code = str(o.get("code") or "").upper()
+            if not code or str(o.get("status") or "").lower() not in SITE_OPEN_STATUSES:
+                continue
+            if register_site_nudge(code, o, now):
+                registered.append(code)
+    with site_pending_lock:
+        site_items = [{"code": c, "age_min": int((now - int(r.get("since") or now)) / 60),
+                       "sent": int(r.get("sent") or 0), "pkg": r.get("pkg")}
+                      for c, r in site_pending.items()]
+    with pending_lock:
+        bot_items = [{"order": k, "sent": int(v.get("sent") or 0)}
+                     for k, v in pending_orders.items()]
+    due = []
+    for item in site_items:
+        sent = item["sent"]
+        if sent >= len(NUDGE_AT_MINUTES):
+            continue
+        if item["age_min"] * 60 >= NUDGE_AT_MINUTES[sent] * 60:
+            minutes = NUDGE_AT_MINUTES[sent]
+            due.append({"code": item["code"], "minutes": minutes,
+                        "text": nudge_text(item["code"], item["pkg"], minutes,
+                                           minutes >= NUDGE_AT_MINUTES[-1])})
+    test = None
+    if (request.args.get("send") or "") == "1":
+        code = (request.args.get("code") or "TH-TEST").strip().upper()
+        minutes = int(request.args.get("minutes") or 1)
+        try:
+            bot.send_message(ADMIN, "🧪 اختبار تنبيه أوردرات الموقع — مش أوردر حقيقي، تجاهل الرسالة اللي بعدها")
+        except Exception as e:
+            print("nudge probe marker failed", mask_text(e, 120))
+        test = {"code": code, "minutes": minutes,
+                "sent": send_site_nudge(code, "30 UC", minutes),
+                "text": nudge_text(code, "30 UC", minutes, False)}
+    with nudge_log_lock:
+        log_tail = list(nudge_log)[-8:]
+    return {"ok": True, "site_read": site_state,
+            "site_error": _SITE_NUDGE_READ["error"],
+            "registered_now": registered, "site_pending": site_items,
+            "bot_pending": bot_items, "due": due, "test": test,
+            "nudge_log": log_tail, "closure": str(get_closure_status()[0])}
 
 
 @app.get("/webhook")
@@ -5350,6 +5627,8 @@ threading.Thread(target=startup_panel_cleanup, daemon=True).start()
 if os.environ.get("WA_REMINDERS", "1").strip().lower() not in ("0", "false", "no"):
     threading.Thread(target=panel_face_loop, daemon=True).start()
     threading.Thread(target=reminder_loop, daemon=True).start()
+    # The site's orders are read once a minute and alerted on the same clock.
+    threading.Thread(target=site_nudge_loop, daemon=True).start()
 
 if os.environ.get("WA_QUIET_ALERT", "1").strip().lower() not in ("0", "false", "no"):
     threading.Thread(target=quiet_alert_loop, daemon=True).start()
