@@ -5738,6 +5738,45 @@ def panel_probe():
             "pinned": _pinned_message_id()}
 
 
+@app.get("/card-probe")
+def card_probe():
+    """Send one clearly-marked test card into the admin chat, for a look at it.
+
+    Guarded like /lookup-probe. kind=card sends the order card as the shop sees
+    it; kind=nudge sends the reminder card the minute loop sends. Both carry the
+    same numbers, the same copy buttons and the same decision buttons, and both
+    open with a line saying it is a test - nothing here can be mistaken for a
+    real order, and no order record is created.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"card-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    kind = (request.args.get("kind") or "card").strip().lower()
+    code = (request.args.get("code") or "TH-TEST").strip().upper()
+    rec = {"code": code, "status": "received", "packageTitle": "60 UC", "price": 55,
+           "playerId": "570980785", "playerName": "Thepulgwalk",
+           "paymentLabel": "محفظة كاش", "walletNumber": "01012345678",
+           "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
+           "proof": {"at": "test"}}
+    prefix = "🧪 تجربة — مش أوردر حقيقي\n\n"
+    if kind == "nudge":
+        body = nudge_card_text(code, 1, site_order_card_admin(code, rec), False)
+        markup = site_nudge_markup(code)
+    else:
+        body = site_order_card_admin(code, rec)
+        markup = types.InlineKeyboardMarkup()
+        markup.add(btn("✅ تم الشحن", "d:" + code), btn("❌ رفض", "r:" + code))
+    markup = copy_number_buttons(markup, rec.get("playerId"), rec.get("walletNumber"))
+    try:
+        msg = _send_card_html(ADMIN, prefix + body, None, markup)
+    except Exception as e:
+        return {"ok": False, "error": repr(e)[:160]}, 500
+    return {"ok": True, "kind": kind, "code": code,
+            "mid": getattr(msg, "message_id", None), "text": prefix + body}
+
+
 @app.get("/webhook")
 def verify():
     args = request.args
