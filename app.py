@@ -1763,19 +1763,51 @@ def site_order_card_admin(code, rec):
     return "\n".join(lines)
 
 
-def bot_order_card(oid, rec):
-    label = {"open": "مفتوح ⏳", "ok": "تم الشحن ✅", "no": "مرفوض ❌"}.get(rec.get("status"), "غير معروف")
-    # The stored display is masked; the full number is what he copies and calls.
-    phone = rec.get("wa") or "-"
+# The bot's own statuses in the website card's words, so one builder draws both.
+BOT_STATUS_AS_SITE = {"open": "received", "ok": "delivered", "no": "cancelled"}
+
+
+def bot_record_as_site(oid, rec):
+    """A bot order record in the website card's terms.
+
+    The shop likes the website card exactly as it comes out - code spans on
+    every number, the player id on its own line, the wallet numbers blue - and
+    that builder already sends as HTML on the live service. So the bot order is
+    handed to the same builder instead of keeping a second format of its own.
+    """
     key = str(rec.get("key") or "")
-    if key and not is_tg(key):
-        phone = local_phone(key) or phone
-    return ("🧾 " + hcode(oid) + " — " + hesc(label) + "\n"
-            "🎮 الباقة: " + hcode(PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-"))) + "\n"
-            "💰 السعر: " + hcode(rec.get("amount") if rec.get("amount") is not None else "-") + " جنيه\n"
-            "🔢 ID اللاعب: " + hcode(rec.get("pubg") or "-") + "\n"
-            "📱 المحوّل من: " + hcode(phone) + "\n"
-            "🕒 وقت الطلب: " + hcode(rec.get("ts") or "-"))
+    created = ""
+    try:
+        if rec.get("paid_at"):
+            created = time.strftime("%Y-%m-%dT%H:%M:%S",
+                                    time.gmtime(int(rec["paid_at"])))
+    except Exception:
+        created = ""
+    return {
+        "code": str(oid),
+        "status": BOT_STATUS_AS_SITE.get(str(rec.get("status") or ""), "received"),
+        "packageTitle": PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-")),
+        "price": rec.get("amount"),
+        "playerId": str(rec.get("pubg") or "-"),
+        "playerName": str(rec.get("pname") or "").strip(),
+        "paymentLabel": "تيليجرام" if is_tg(key) else "واتساب",
+        "paymentAddress": WA_WALLET,
+        "walletNumber": (tg_chat_id(key) or key) if is_tg(key) else (local_phone(key) or ""),
+        "createdAt": created,
+        "proof": bool(rec.get("proof_file")),
+    }
+
+
+def bot_order_card(oid, rec):
+    """The bot's order card: the website card's shape, plus its wallet warning."""
+    warn = wallet_warning(str(rec.get("key") or ""), rec.get("pubg"),
+                          rec.get("amount"), order_id=oid,
+                          status=rec.get("status"))
+    body = site_order_card_admin(oid, bot_record_as_site(oid, rec))
+    if warn:
+        head, _, rest = body.partition("\n")
+        body = head + "\n" + hesc(warn) + ("\n" + rest if rest else "")
+    return body
 
 
 def orders_by_phone(digits):
@@ -2863,27 +2895,8 @@ def local_phone(digits):
 
 
 def card_text_from_record(order_id, rec):
-    """The card rebuilt from the order record, for when the original is gone."""
-    key = str(rec.get("key") or "")
-    channel = "تيليجرام" if is_tg(key) else "واتساب"
-    # The stored display is masked ("****5832"); the shop matches the transfer on
-    # the whole number, so the card shows and copies the whole number.
-    phone = rec.get("wa") or "-"
-    if key and not is_tg(key):
-        phone = local_phone(key) or phone
-    warn = wallet_warning(key, rec.get("pubg"), rec.get("amount"),
-                          order_id=order_id, status=rec.get("status"))
-    return ("🆕 طلب جديد (" + hesc(channel) + ")\n"
-            + (hesc(warn) + "\n" if warn else "")
-            + "🆔 رقم الطلب: " + hcode(order_id) + "\n"
-            "🎮 الباقة: " + hcode(PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-"))) + "\n"
-            "💰 السعر: " + hcode(rec.get("amount") or "-") + " جنيه\n"
-            "🔢 ID اللاعب: " + hcode(rec.get("pubg") or "-") + "\n"
-            + ("👤 الاسم: " + hcode(str(rec.get("pname")).strip()) + "\n"
-               if str(rec.get("pname") or "").strip()
-               else "⚠️ الاسم مش متأكد — راجع الـ ID\n")
-            + ("💬 حساب التيليجرام: " + hcode(tg_chat_id(key) or key) + "\n"
-               if is_tg(key) else "📱 المحوّل من: " + hcode(phone) + "\n"))
+    """The live card for an order, rebuilt from its record: one builder only."""
+    return bot_order_card(order_id, rec)
 
 
 def repost_card(order_id, body, proof=None, ptype="image/jpeg", proof_file=None, wa_id=None):
@@ -3928,7 +3941,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-31 orders survive restart, card rebuilt not reused, last_card in health"
+BUILD_MARKER = "2026-12-31 bot card = site card shape; orders survive restart; last_card in health"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -4628,6 +4641,16 @@ def _send_admin_photo(text, photo, photo_type="image/jpeg", markup=None, order_i
 def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id=None,
                  register=True):
     """Post the WhatsApp order into the admin chat the panel lives in."""
+    # The card is always rebuilt from the record: a caller's older text can be
+    # an old format, and a live card must never come from stale wording.
+    if order_id:
+        try:
+            with orders_lock:
+                rec_now = dict(orders.get(str(order_id)) or {})
+            if rec_now:
+                text = card_text_from_record(str(order_id), rec_now)
+        except Exception as e:
+            rlog("card rebuild for the live card failed:", str(order_id), repr(e)[:120])
     try:
         # The same keyboard every other order message carries, built from the
         # order number: a card must never go out without the buttons he acts on.
