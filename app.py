@@ -5763,7 +5763,8 @@ def card_probe():
     code = (request.args.get("code") or "TH-TEST").strip().upper()
     rec = {"code": code, "status": "received", "packageTitle": "60 UC", "price": 55,
            "playerId": "570980785", "playerName": "Thepulgwalk",
-           "paymentLabel": "محفظة كاش", "walletNumber": "01012345678",
+           "paymentLabel": "محفظة كاش", "paymentAddress": "01210111960",
+           "walletNumber": "01012345678",
            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime()),
            "proof": {"at": "test"}}
     prefix = "🧪 تجربة — مش أوردر حقيقي\n\n"
