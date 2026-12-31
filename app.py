@@ -287,6 +287,99 @@ def _unpack_wa_sessions(items):
 ORDERS_PERSIST_MAX = 8
 orders = {}
 orders_lock = threading.Lock()
+# The panel carrier holds only the newest few records, so a pending order could
+# fall out of it and a restart then orphaned its card ("مفيش بيانات للطلب").
+# Every change is written here as well, and read back at boot before the panel.
+ORDERS_FILE = "orders_store.json"
+ORDERS_RESTORED = {"count": 0, "at": None}
+
+
+def save_orders_file():
+    """Write every order record to disk. Never raises."""
+    try:
+        with orders_lock:
+            rows = {k: dict(v) for k, v in orders.items()}
+        # The card message ids travel with the records: a button press after a
+        # restart has to find the card it belongs to, or the rebuilt card is
+        # posted again and the chat fills with duplicates.
+        try:
+            with card_msgs_lock:
+                mids = {str(k): int(v) for k, v in card_msgs.items()}
+        except Exception:
+            mids = {}
+        tmp = ORDERS_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"at": int(time.time()), "orders": rows, "card_msgs": mids},
+                      f, ensure_ascii=False)
+        os.replace(tmp, ORDERS_FILE)
+    except Exception as e:
+        print("orders file save failed", mask_text(e, 120), flush=True)
+
+
+def load_orders_file():
+    """Read the records back at boot. Returns how many were added."""
+    try:
+        with open(ORDERS_FILE) as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        return 0
+    except Exception as e:
+        print("orders file load failed", mask_text(e, 120), flush=True)
+        return 0
+    rows = doc.get("orders") if isinstance(doc, dict) else None
+    if not isinstance(rows, dict):
+        return 0
+    added = 0
+    with orders_lock:
+        for oid, rec in rows.items():
+            if isinstance(rec, dict) and oid not in orders:
+                orders[oid] = rec
+                added += 1
+    try:
+        load_card_msgs(doc.get("card_msgs") or {})
+    except Exception:
+        pass
+    ORDERS_RESTORED["count"] = added
+    ORDERS_RESTORED["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print("orders restored from disk:", added, flush=True)
+    return added
+
+
+def load_card_msgs(mids):
+    """Card message ids from the disk copy, so a button still finds its card."""
+    if not isinstance(mids, dict):
+        return 0
+    added = 0
+    for oid, mid in mids.items():
+        try:
+            with card_msgs_lock:
+                if str(oid) not in card_msgs:
+                    card_msgs[str(oid)] = int(mid)
+                    added += 1
+        except (TypeError, ValueError):
+            pass
+    if added:
+        print("card message ids restored from disk:", added, flush=True)
+    return added
+
+
+def orders_store_check():
+    """What the order store holds right now, and how fresh the disk copy is."""
+    try:
+        with orders_lock:
+            total = len(orders)
+            pending = sum(1 for r in orders.values()
+                          if (r or {}).get("status") not in ("ok", "no"))
+        try:
+            age = int(time.time() - os.path.getmtime(ORDERS_FILE))
+            size = os.path.getsize(ORDERS_FILE)
+        except Exception:
+            age, size = None, None
+        return {"orders": total, "pending": pending, "file_age_s": age,
+                "file_bytes": size, "restored_on_boot": ORDERS_RESTORED["count"],
+                "restored_at": ORDERS_RESTORED["at"]}
+    except Exception as e:
+        return {"error": repr(e)[:120]}
 
 
 ORDER_FIELDS = ("status", "pkg", "pubg", "wa", "amount", "ts",
@@ -297,7 +390,13 @@ def _pack_orders():
     """The order record that must survive a restart and the message cleanup."""
     try:
         with orders_lock:
-            keys = list(orders)[-ORDERS_PERSIST_MAX:]
+            # Pending orders first: a card that is still waiting must never be
+            # trimmed away by newer decided ones.
+            all_keys = list(orders)
+            pending_keys = [k for k in all_keys
+                            if (orders[k] or {}).get("status") not in ("ok", "no")]
+            decided_keys = [k for k in all_keys if k not in pending_keys]
+            keys = pending_keys + decided_keys[-ORDERS_PERSIST_MAX:]
             out = {}
             for k in keys:
                 rec = orders[k]
@@ -382,6 +481,7 @@ def record_order(order_id, pkg="", pubg="", wa_id="", amount=None):
         # moment the transfer was confirmed, and the late clock starts here.
         rec["key"] = str(wa_id or "")[:24]
         rec["paid_at"] = int(time.time())
+    save_orders_file()
 
 
 # ---------------------------------------------------------------- customers
@@ -754,6 +854,7 @@ def set_order_status(order_id, status):
     with orders_lock:
         rec = orders.setdefault(order_id, {})
         rec["status"] = status
+    save_orders_file()
 
 
 def state_payload(level=0):
@@ -901,6 +1002,7 @@ def load_state_from_panel():
 
 
 load_bot_state()
+load_orders_file()
 
 
 LAST_FACE = {"line": None}
@@ -1150,6 +1252,7 @@ def save_state_now():
     only on order events: a deploy in the middle of a conversation then lost
     whatever step the customer was on.
     """
+    save_orders_file()
     mid = state.get("panel_msg_id")
     editor = getattr(bot, "edit_message_text", None)
     if not mid or editor is None:
@@ -1275,6 +1378,7 @@ def _panel_edit_in_place(text_prefix="لوحة تحكم البوت", visible_sta
     Anything else falls through to the send-and-pin path below, which is the one
     that verifies a brand new message: a redraw must never leave no panel.
     """
+    save_orders_file()
     mid = state.get("panel_msg_id")
     editor = getattr(bot, "edit_message_text", None)
     if not mid or editor is None or visible_state:
@@ -2617,6 +2721,7 @@ def claim_order(order_id, uid, name):
         rec = orders.setdefault(order_id, {})
         rec["who"] = name
         rec["who_id"] = str(uid)
+    save_orders_file()
     return True
 WA_CARDS_MAX = 8
 # The message id of each order's card in the admin chat. The one-line nudges are
@@ -2840,8 +2945,14 @@ def post_order_card(order_id):
     if not card.get("text") and not rec:
         return False
     # Always drawn from the record: a stored card can be an old format with a
-    # masked number, and the reminder has to read like the card he knows.
-    body = card_text_from_record(order_id, rec) if rec else card.get("text")
+    # masked number, and the reminder has to read like the card he knows. With
+    # no record at all the stored text is escaped and sent as plain text - an
+    # old card with a raw & must never be pushed through HTML.
+    if rec:
+        body = card_text_from_record(order_id, rec)
+    else:
+        body = hesc(card.get("text") or "")
+        rlog("card rebuilt with no record - sending it plain:", str(order_id))
     wa_id = card.get("wa_id") or str(rec.get("key") or "")
     return repost_card(order_id, body, card.get("proof"), card.get("ptype") or "image/jpeg",
                        card.get("proof_file") or rec.get("proof_file"), wa_id)
@@ -3168,23 +3279,65 @@ def nudge_card_text(code, minutes, card_body, last=False):
     return nudge_head(minutes, last) + "\n\n" + body
 
 
-def _send_card_html(chat, text, reply_to, markup):
-    """Send a card as HTML, falling back to the same text without markup.
+# What the last card actually looked like when it left: which order, HTML with
+# its copy-on-tap numbers or a plain fallback, and when. /health reads this so
+# "the card went out plain" is answerable from the running service.
+LAST_CARD = {"order": None, "mode": None, "at": None, "note": ""}
 
-    The card carries <code> spans so every number copies on a tap. If Telegram
-    refuses the markup for any reason the card still goes out - plain, never
-    lost - and the failure is written to the log.
+
+def note_card(order_id, mode, note=""):
+    try:
+        LAST_CARD["order"] = str(order_id or "") or None
+        LAST_CARD["mode"] = mode
+        LAST_CARD["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        LAST_CARD["note"] = str(note or "")[:90]
+    except Exception:
+        pass
+
+
+def _send_card_html(chat, text, reply_to, markup, order_id=None):
+    """Send a card as HTML, and rebuild it from the record if Telegram refuses.
+
+    The card carries <code> spans so every number copies on a tap. If the markup
+    is refused, the card is rebuilt from the order record and sent again as
+    HTML; only when that fails too does it go out plain. Every step is logged
+    loudly, because a plain card is a card whose numbers cannot be copied.
     """
     kw = {"reply_markup": markup, "parse_mode": "HTML"}
     if reply_to:
         kw["reply_to_message_id"] = reply_to
         kw["allow_sending_without_reply"] = True
     try:
-        return bot.send_message(chat, text, **kw)
+        msg = bot.send_message(chat, text, **kw)
+        note_card(order_id, "html")
+        return msg
     except Exception as e:
-        rlog("card html send failed, sending plain:", repr(e)[:120])
-        kw.pop("parse_mode", None)
-        return bot.send_message(chat, strip_tags(text), **kw)
+        err = repr(e)[:140]
+        rlog("CARD HTML SEND FAILED:", str(order_id), err)
+    rebuilt = None
+    if order_id:
+        try:
+            with orders_lock:
+                rec = dict(orders.get(str(order_id)) or {})
+            if rec:
+                rebuilt = card_text_from_record(str(order_id), rec)
+        except Exception as e2:
+            rlog("CARD REBUILD FAILED:", str(order_id), repr(e2)[:140])
+    if rebuilt:
+        try:
+            msg = bot.send_message(chat, rebuilt, **kw)
+            rlog("CARD RESENT REBUILT FROM RECORD:", str(order_id))
+            note_card(order_id, "html", "rebuilt after html failure")
+            return msg
+        except Exception as e3:
+            rlog("CARD REBUILT HTML FAILED TOO - going plain:",
+                 str(order_id), repr(e3)[:140])
+            note_card(order_id, "plain", "rebuilt html failed: " + repr(e3)[:60])
+            kw.pop("parse_mode", None)
+            return bot.send_message(chat, strip_tags(rebuilt), **kw)
+    note_card(order_id, "plain", "html failed: " + err[:60])
+    kw.pop("parse_mode", None)
+    return bot.send_message(chat, strip_tags(text), **kw)
 
 
 def send_queue_nudge(order_id, rec, minutes):
@@ -3219,7 +3372,8 @@ def send_queue_nudge(order_id, rec, minutes):
             note_nudge(order_id, "repost failed", None, repr(e))
     if mid:
         try:
-            res = _send_card_html(ADMIN, text, mid, order_card_markup(order_id))
+            res = _send_card_html(ADMIN, text, mid, order_card_markup(order_id),
+                                  order_id=order_id)
             sent = True
             # Telegram answers with reply_to_message only when the quote was
             # really attached; without it the message went out plain.
@@ -3233,7 +3387,8 @@ def send_queue_nudge(order_id, rec, minutes):
             note_nudge(order_id, "reply failed", mid, repr(e))
     if not sent:
         try:
-            res = _send_card_html(ADMIN, text, None, order_card_markup(order_id))
+            res = _send_card_html(ADMIN, text, None, order_card_markup(order_id),
+                                  order_id=order_id)
             note_nudge(order_id, "plain", None)
             ensure_order_buttons(res, order_card_markup(order_id), order_id)
         except Exception as e:
@@ -3415,7 +3570,7 @@ def send_site_nudge(code, rec, minutes):
             reply_to = None
     markup = copy_number_buttons(markup, rec.get("playerId"), rec.get("walletNumber"))
     try:
-        msg = _send_card_html(ADMIN, text, reply_to, markup)
+        msg = _send_card_html(ADMIN, text, reply_to, markup, order_id=code)
     except Exception as e:
         note_nudge(code, "site send failed", None, repr(e))
         return False
@@ -3773,7 +3928,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-26 durable proof photo, payment wording, live panel line"
+BUILD_MARKER = "2026-12-31 orders survive restart, card rebuilt not reused, last_card in health"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -4416,23 +4571,51 @@ def _send_admin_photo(text, photo, photo_type="image/jpeg", markup=None, order_i
     caller puts "photo missing" on the card instead of sending it looking whole.
     """
     caption = text[:1024]
+    rebuilt_caption = [None]
     if isinstance(photo, (bytes, bytearray)):
         data = bytes(photo)
         tries = (
-            ("photo", lambda: bot.send_photo(ADMIN, data, caption=caption, reply_markup=markup,
-                                             parse_mode="HTML")),
+            ("photo", lambda: bot.send_photo(ADMIN, data, reply_markup=markup,
+                                             parse_mode="HTML",
+                                             caption=(rebuilt_caption[0] or caption))),
             ("document", lambda: bot.send_document(ADMIN, ("proof.jpg", data),
-                                                   caption=caption, reply_markup=markup,
-                                                   parse_mode="HTML")),
+                                                   reply_markup=markup, parse_mode="HTML",
+                                                   caption=(rebuilt_caption[0] or caption))),
         )
     else:
-        tries = (("photo-id", lambda: bot.send_photo(ADMIN, photo, caption=caption,
-                                                     reply_markup=markup, parse_mode="HTML")),)
+        tries = (("photo-id", lambda: bot.send_photo(ADMIN, photo, reply_markup=markup,
+                                                     parse_mode="HTML",
+                                                     caption=(rebuilt_caption[0] or caption))),)
     for name, call in tries:
         try:
             msg = call()
         except Exception as e:
             rlog("proof photo failed", str(order_id or "-"), name, mask_text(e, 160))
+            # A refused caption is not a refused photo: the card is rebuilt from
+            # the record and the photo is tried once more with it.
+            if ("parse" in str(e).lower() or "entit" in str(e).lower()) \
+                    and order_id and rebuilt_caption[0] is None:
+                try:
+                    with orders_lock:
+                        rec = dict(orders.get(str(order_id)) or {})
+                    if rec:
+                        rebuilt_caption[0] = card_text_from_record(str(order_id), rec)[:1024]
+                        rlog("PHOTO CAPTION REFUSED - rebuilt from record:",
+                             str(order_id))
+                except Exception as e2:
+                    rlog("caption rebuild failed:", str(order_id), repr(e2)[:120])
+                if rebuilt_caption[0]:
+                    try:
+                        msg = call()
+                    except Exception as e3:
+                        rlog("proof photo rebuilt caption failed",
+                             str(order_id or "-"), name, mask_text(e3, 160))
+                        continue
+                    if msg is not None:
+                        rlog("proof photo sent with rebuilt caption",
+                             str(order_id or "-"), name,
+                             getattr(msg, "message_id", "-"))
+                        return msg
             continue
         if msg is not None:
             rlog("proof photo sent", str(order_id or "-"), name,
@@ -4458,11 +4641,9 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
                 # A card that lost its photo must say so: a card that looks
                 # complete without it is how the shop ships an unverified order.
                 body += "\n⚠️ صورة التحويل مش مرفقة — اطلبها من العميل"
-            try:
-                sent = bot.send_message(ADMIN, body, reply_markup=markup, parse_mode="HTML")
-            except Exception as e:
-                rlog("card html send failed, sending plain:", repr(e)[:120])
-                sent = bot.send_message(ADMIN, strip_tags(body), reply_markup=markup)
+            # Same rule as every other card: if the HTML is refused, rebuild the
+            # card from the record and send it again - never settle for plain.
+            sent = _send_card_html(ADMIN, body, None, markup, order_id=order_id)
         ensure_order_buttons(sent, markup, order_id)
         # Record the message so the admin chat's own cleanup can delete the
         # oldest orders later - WhatsApp orders used to be invisible to it.
@@ -5561,7 +5742,19 @@ def health():
         # The commit this process was built from. Render injects it, so /health
         # answers "what is deployed" without anyone remembering to edit a
         # constant in the same commit they deploy.
-        "commit": (os.environ.get("RENDER_GIT_COMMIT") or "").strip()[:12],
+        # Northflank stamps the deployed commit as NF_DEPLOYMENT_SHA; Render
+        # used RENDER_GIT_COMMIT. Either way /health says what is really
+        # running, not what someone meant to deploy.
+        "commit": ((os.environ.get("NF_DEPLOYMENT_SHA")
+                    or os.environ.get("RENDER_GIT_COMMIT") or "").strip()[:12]),
+        "commit_source": ("NF_DEPLOYMENT_SHA" if os.environ.get("NF_DEPLOYMENT_SHA")
+                          else ("RENDER_GIT_COMMIT" if os.environ.get("RENDER_GIT_COMMIT")
+                                else "none")),
+        # The last card this process actually built and sent: which order, in
+        # which form (html carries copy-on-tap numbers), and when.
+        "last_card": dict(LAST_CARD),
+        # Order records on disk: a restart must not orphan a pending card.
+        "orders_store": orders_store_check(),
         "late_guarantee": bool(LATE_GUARANTEE),
         "signature_enforced": bool(WA_APP_SECRET),
         "support": bool(SUP_TOKEN and SUP_PHONE_ID),
@@ -6590,6 +6783,17 @@ def sup_webhook():
     threading.Thread(target=sup_process, args=(payload,), daemon=True).start()
     return "ok", 200
 
+
+# Late in the module, once every store it touches exists: the card message ids
+# that let a button press after a restart find the card it belongs to.
+try:
+    with open(ORDERS_FILE) as _f:
+        _doc = json.load(_f)
+    load_card_msgs((_doc or {}).get("card_msgs") or {})
+except FileNotFoundError:
+    pass
+except Exception as _e:
+    print("card msg restore failed", repr(_e)[:120], flush=True)
 
 log("support desk:", "on" if sup_on() else "off (no token/number)",
     "| secret:", "set" if SUP_APP_SECRET else "MISSING")
