@@ -1636,14 +1636,14 @@ def site_order_card_admin(code, rec):
     """
     st = SITE_STATUS_AR.get(str(rec.get("status") or ""), str(rec.get("status") or "-"))
     lines = ["🧾 أوردر " + hcode(code) + " — " + hesc(st),
-             "🎮 الباقة: " + hesc(rec.get("packageTitle") or rec.get("packageId") or "-"),
+             "🎮 الباقة: " + hcode(rec.get("packageTitle") or rec.get("packageId") or "-"),
              "💰 السعر: " + hcode(rec.get("price") if rec.get("price") is not None else "-") + " جنيه",
              "🔢 ID اللاعب: " + hcode(rec.get("playerId") or "-")]
     if rec.get("playerName"):
-        lines.append("👤 الاسم: " + hesc(rec.get("playerName")))
+        lines.append("👤 الاسم: " + hcode(rec.get("playerName")))
     else:
         lines.append("⚠️ الاسم مش متأكد — راجع الـ ID")
-    lines.append("💳 الدفع: " + hesc(rec.get("paymentLabel") or rec.get("paymentId") or "-"))
+    lines.append("💳 الدفع: " + hcode(rec.get("paymentLabel") or rec.get("paymentId") or "-"))
     if rec.get("paymentAddress"):
         lines.append("🏦 محفظة المتجر: " + hcode(rec.get("paymentAddress")))
     if rec.get("walletNumber"):
@@ -1665,7 +1665,7 @@ def bot_order_card(oid, rec):
     if key and not is_tg(key):
         phone = re.sub(r"\D", "", key) or phone
     return ("🧾 " + hcode(oid) + " — " + hesc(label) + "\n"
-            "🎮 الباقة: " + hesc(PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-"))) + "\n"
+            "🎮 الباقة: " + hcode(PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-"))) + "\n"
             "💰 السعر: " + hcode(rec.get("amount") if rec.get("amount") is not None else "-") + " جنيه\n"
             "🔢 ID اللاعب: " + hcode(rec.get("pubg") or "-") + "\n"
             "📱 المحوّل من: " + hcode(phone) + "\n"
