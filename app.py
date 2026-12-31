@@ -5563,7 +5563,8 @@ def nudge_probe():
                 registered.append(code)
     with site_pending_lock:
         site_items = [{"code": c, "age_min": int((now - int(r.get("since") or now)) / 60),
-                       "sent": int(r.get("sent") or 0), "pkg": r.get("pkg")}
+                       "sent": int(r.get("sent") or 0), "pkg": r.get("pkg"),
+                       "rec": r.get("rec") or {}}
                       for c, r in site_pending.items()]
     with pending_lock:
         bot_items = [{"order": k, "sent": int(v.get("sent") or 0)}
@@ -5575,9 +5576,11 @@ def nudge_probe():
             continue
         if item["age_min"] * 60 >= NUDGE_AT_MINUTES[sent] * 60:
             minutes = NUDGE_AT_MINUTES[sent]
+            rec = item.get("rec") or {"packageTitle": item.get("pkg")}
             due.append({"code": item["code"], "minutes": minutes,
-                        "text": nudge_text(item["code"], item["pkg"], minutes,
-                                           minutes >= NUDGE_AT_MINUTES[-1])})
+                        "text": nudge_card_text(item["code"], minutes,
+                                                site_order_card_admin(item["code"], rec),
+                                                minutes >= NUDGE_AT_MINUTES[-1])})
     test = None
     if (request.args.get("send") or "") == "1":
         code = (request.args.get("code") or "TH-TEST").strip().upper()
