@@ -1583,6 +1583,8 @@ def site_order_card_admin(code, rec):
     if rec.get("playerName"):
         lines.append("👤 الاسم: " + str(rec.get("playerName")))
     lines.append("💳 الدفع: " + str(rec.get("paymentLabel") or rec.get("paymentId") or "-"))
+    if rec.get("walletNumber"):
+        lines.append("📱 المحفظة اللي حوّل منها: " + str(rec.get("walletNumber")))
     if rec.get("createdAt"):
         lines.append("🕒 وقت الطلب: " + site_time_ar(rec.get("createdAt")))
     if rec.get("proof"):
@@ -2978,11 +2980,35 @@ REFUND_PENDING_TEXT = ("طلبك لسه معلق عندنا، وجاري است�
 
 
 def nudge_text(order_id, pkg, minutes, last=False):
+    """The one-line reminder, kept for the log and for older callers."""
     body = ("⏰ الطلب " + str(order_id) + " مستني قرارك من " + str(minutes)
             + (" دقايق" if minutes < 11 else " دقيقة") + " — 🎮 " + str(pkg))
     if last:
         body += " (آخر تنبيه)"
     return body
+
+
+def nudge_head(minutes, last=False):
+    """The one line that says how long the order has waited."""
+    head = "⏰ تنبيه " + str(minutes) + (" دقايق" if minutes < 11 else " دقيقة")
+    if last:
+        head += " (آخر تنبيه)"
+    return head
+
+
+def nudge_card_text(code, minutes, card_body, last=False):
+    """The reminder is the order's own card, under one line saying how long.
+
+    He asked for the alert itself to be the order message, so what he reads
+    every minute is the card he already knows: package, price, player id, the
+    number the customer pays from, the time, and the same buttons. The photo is
+    not re-sent: thirty copies of it would bury the chat and the details are
+    what he decides on.
+    """
+    body = str(card_body or "").strip()
+    if not body:
+        body = "🧾 أوردر " + str(code)
+    return nudge_head(minutes, last) + "\n\n" + body
 
 
 def send_queue_nudge(order_id, rec, minutes):
@@ -2991,7 +3017,10 @@ def send_queue_nudge(order_id, rec, minutes):
         stored = dict(orders.get(order_id) or {})
     pkg = info.get("pkg") or stored.get("pkg") or "-"
     last = minutes >= NUDGE_AT_MINUTES[-1]
-    text = nudge_text(order_id, pkg, minutes, last)
+    with wa_cards_lock:
+        card = dict(wa_cards.get(str(order_id)) or {})
+    card_body = card.get("text") or card_text_from_record(order_id, stored)
+    text = nudge_card_text(order_id, minutes, card_body, last)
     # A reply to the order's own card: tapping the nudge jumps back to that
     # message. If the card id is unknown (an order restored from an older
     # panel, or a card deleted by the chat cleanup) the card is posted again
@@ -3180,7 +3209,8 @@ def register_site_nudge(code, rec, now=None, resume=None):
         site_pending[code] = {"since": since, "last": now, "sent": sent_from,
                               "done": sent_from >= len(NUDGE_AT_MINUTES),
                               "pkg": str((rec or {}).get("packageTitle")
-                                         or (rec or {}).get("packageId") or "-")}
+                                         or (rec or {}).get("packageId") or "-"),
+                              "rec": dict(rec or {})}
     return True
 
 
@@ -3196,13 +3226,27 @@ def site_nudge_markup(code):
     return markup
 
 
-def send_site_nudge(code, pkg, minutes):
-    """One line about a site order, carrying the buttons that settle it."""
+def send_site_nudge(code, rec, minutes):
+    """The site order's own card again, under the line saying how long."""
+    rec = rec if isinstance(rec, dict) else {"packageTitle": str(rec or "-")}
     last = minutes >= NUDGE_AT_MINUTES[-1]
-    text = nudge_text(code, pkg, minutes, last)
+    text = nudge_card_text(code, minutes, site_order_card_admin(code, rec), last)
     markup = site_nudge_markup(code)
+    # The card the site posted in the chat is the thing he taps back to; the
+    # order record carries its message id, so the reminder hangs under it.
+    reply_to = None
+    tg = rec.get("tg")
+    if isinstance(tg, dict):
+        try:
+            reply_to = int(tg.get("orderMsg") or 0) or None
+        except (TypeError, ValueError):
+            reply_to = None
     try:
-        msg = bot.send_message(ADMIN, text, reply_markup=markup)
+        if reply_to:
+            msg = bot.send_message(ADMIN, text, reply_to_message_id=reply_to,
+                                   allow_sending_without_reply=True, reply_markup=markup)
+        else:
+            msg = bot.send_message(ADMIN, text, reply_markup=markup)
     except Exception as e:
         note_nudge(code, "site send failed", None, repr(e))
         return False
@@ -3230,6 +3274,10 @@ def tick_site_nudges(now=None):
                 continue
             open_rows[code] = o
             register_site_nudge(code, o, now, resume=first_read)
+            with site_pending_lock:
+                r0 = site_pending.get(code)
+                if r0 is not None:
+                    r0["rec"] = dict(o)
         _SITE_NUDGE_RESUMED["done"] = True
     try:
         closed = get_closure_status()[0]
@@ -3252,7 +3300,8 @@ def tick_site_nudges(now=None):
             # Outside opening hours nothing is sent and nothing is counted, so
             # the first line still arrives when the shop opens.
             continue
-        send_site_nudge(code, rec.get("pkg") or "-", NUDGE_AT_MINUTES[sent])
+        send_site_nudge(code, rec.get("rec") or {"packageTitle": rec.get("pkg")},
+                        NUDGE_AT_MINUTES[sent])
         fired += 1
         with site_pending_lock:
             r = site_pending.get(code)
@@ -5537,9 +5586,14 @@ def nudge_probe():
             bot.send_message(ADMIN, "🧪 اختبار تنبيه أوردرات الموقع — مش أوردر حقيقي، تجاهل الرسالة اللي بعدها")
         except Exception as e:
             print("nudge probe marker failed", mask_text(e, 120))
+        probe_rec = {"code": code, "packageTitle": "30 UC", "price": 40,
+                     "playerId": "-", "paymentLabel": "محفظة كاش",
+                     "walletNumber": "01012345678",
+                     "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())}
         test = {"code": code, "minutes": minutes,
-                "sent": send_site_nudge(code, "30 UC", minutes),
-                "text": nudge_text(code, "30 UC", minutes, False)}
+                "sent": send_site_nudge(code, probe_rec, minutes),
+                "text": nudge_card_text(code, minutes, site_order_card_admin(code, probe_rec),
+                                        minutes >= NUDGE_AT_MINUTES[-1])}
     with nudge_log_lock:
         log_tail = list(nudge_log)[-8:]
     return {"ok": True, "site_read": site_state,
