@@ -1467,31 +1467,145 @@ def admin_cmd(m):
         return
     send_admin_panel("لوحة تحكم البوت")
 
+# ---- the admin's order search: a TH- code, a bot order, or a customer's phone
+SITE_STATUS_AR = {"received": "في الانتظار ⏳", "processing": "قيد التنفيذ ⏳",
+                  "delivered": "تم الشحن ✅", "cancelled": "ملغي ❌"}
+
+
+def site_order_record(code):
+    """(state, record) for a website order: True found, False the shop says no,
+    None the shop could not be asked."""
+    if not ORDER_API or not ORDER_TOKEN:
+        return None, None
+    try:
+        req = urllib.request.Request(ORDER_API + "/api/admin/orders/" + code,
+                                     headers={"x-admin-token": ORDER_TOKEN})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            j = json.loads(r.read().decode())
+        rec = j.get("order") if isinstance(j.get("order"), dict) else j
+        return True, (rec if isinstance(rec, dict) else {})
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return False, None
+        log("admin site order failed", e.code, code)
+        return None, None
+    except Exception as e:
+        log("admin site order failed", mask_text(e, 120))
+        return None, None
+
+
+def site_time_ar(value):
+    """The site stores UTC; the shop reads Cairo."""
+    try:
+        dt = datetime.strptime(str(value)[:19], "%Y-%m-%dT%H:%M:%S")
+        dt = dt + timedelta(hours=2)
+        return dt.strftime("%d/%m %I:%M") + (" ص" if dt.hour < 12 else " م")
+    except Exception:
+        return str(value or "-")
+
+
+def site_order_card_admin(code, rec):
+    """One website order as the admin needs it: what, how much, for whom, when."""
+    st = SITE_STATUS_AR.get(str(rec.get("status") or ""), str(rec.get("status") or "-"))
+    lines = ["🧾 أوردر " + code + " — " + st,
+             "🎮 الباقة: " + str(rec.get("packageTitle") or rec.get("packageId") or "-"),
+             "💰 السعر: " + str(rec.get("price") if rec.get("price") is not None else "-") + " جنيه",
+             "🔢 ID اللاعب: " + str(rec.get("playerId") or "-")]
+    if rec.get("playerName"):
+        lines.append("👤 الاسم: " + str(rec.get("playerName")))
+    lines.append("💳 الدفع: " + str(rec.get("paymentLabel") or rec.get("paymentId") or "-"))
+    if rec.get("createdAt"):
+        lines.append("🕒 وقت الطلب: " + site_time_ar(rec.get("createdAt")))
+    if rec.get("proof"):
+        lines.append("📸 صورة التحويل: موجودة")
+    if rec.get("note"):
+        lines.append("📝 " + str(rec.get("note"))[:120])
+    return "\n".join(lines)
+
+
+def bot_order_card(oid, rec):
+    label = {"open": "مفتوح ⏳", "ok": "تم الشحن ✅", "no": "مرفوض ❌"}.get(rec.get("status"), "غير معروف")
+    return ("🧾 " + oid + " — " + label + "\n"
+            "🎮 الباقة: " + PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-")) + "\n"
+            "💰 السعر: " + str(rec.get("amount") if rec.get("amount") is not None else "-") + " جنيه\n"
+            "🔢 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
+            "📱 العميل: " + str(rec.get("wa") or "-") + "\n"
+            "🕒 وقت الطلب: " + str(rec.get("ts") or "-"))
+
+
+def orders_by_phone(digits):
+    """Bot orders whose customer key or masked number ends with these digits."""
+    tail = digits[-9:] if len(digits) >= 9 else digits
+    if len(tail) < 6:
+        return []
+    hits = []
+    with orders_lock:
+        for oid, rec in orders.items():
+            kd = re.sub(r"\D", "", str(rec.get("key") or ""))
+            wd = re.sub(r"\D", "", str(rec.get("wa") or ""))
+            if tail and (kd.endswith(tail) or tail in wd or wd.endswith(tail)):
+                hits.append((oid, dict(rec)))
+    hits.sort(key=lambda x: int(x[1].get("paid_at") or 0))
+    return hits
+
+
+def order_answer(q):
+    """What the admin gets for whatever he typed: (text, buttons or None).
+
+    A TH- code is asked of the site itself, so it works for orders this
+    process never saw. A phone number finds the bot's own orders, the only
+    ones that carry a customer's number. Anything else is an order code.
+    """
+    q = (q or "").strip()
+    up = q.upper().replace(" ", "")
+    digits = re.sub(r"\D", "", q)
+
+    if up.startswith("TH"):
+        state, rec = site_order_record(up)
+        if state is True:
+            return site_order_card_admin(up, rec or {}), None
+        if state is False:
+            return "مفيش أوردر بالرقم " + up + " على الموقع.", None
+        return "مش عارف اوصل للموقع دلوقتي. جرب تاني.", None
+
+    with orders_lock:
+        rec = dict(orders.get(up) or {})
+    if rec:
+        return bot_order_card(up, rec), None
+
+    if len(digits) >= 7:
+        hits = orders_by_phone(digits)
+        if len(hits) == 1:
+            oid, r = hits[0]
+            return bot_order_card(oid, r), None
+        if hits:
+            buttons = [(oid + " — " + str(r.get("ts") or ""), "ord:" + oid) for oid, r in hits[-5:]]
+            return ("لقيت " + str(len(hits)) + " طلب بالرقم ده، اختار:", buttons)
+        return ("مفيش طلب بالرقم " + q + " في سجل البوت.\n"
+                "سجل البوت فيه آخر " + str(ORDERS_PERSIST_MAX) + " طلب، "
+                "وأوردرات الموقع بتتجاب برقمها TH-."), None
+
+    return ("مفيش طلب بالرقم " + up + " في السجل (بنسجل آخر "
+            + str(ORDERS_PERSIST_MAX) + " طلب)."), None
+
+
 @bot.message_handler(commands=['order'])
 def order_cmd(m):
-    """Admin-only: what does the shop know about WA-0012?"""
+    """Admin-only: an order by its number, a TH- code, or the customer's phone."""
     if m.from_user.id != ADMIN:
         return
     parts = (m.text or "").split()
     if len(parts) < 2:
-        bot.send_message(ADMIN, "اكتب رقم الطلب: /order WA-0012")
+        bot.send_message(ADMIN, "اكتب رقم الطلب أو رقم تليفون العميل: /order TH-977371")
         return
-    oid = parts[1].strip().upper()
-    with orders_lock:
-        rec = dict(orders.get(oid) or {})
-    if not rec:
-        bot.send_message(ADMIN, "مفيش طلب بالرقم " + oid + " في السجل (بنسجل آخر " + str(ORDERS_PERSIST_MAX) + " طلب).")
+    text, buttons = order_answer(parts[1])
+    if buttons:
+        m2 = types.InlineKeyboardMarkup()
+        for label, cb in buttons:
+            m2.add(types.InlineKeyboardButton(label, callback_data=cb))
+        bot.send_message(ADMIN, text, reply_markup=m2)
         return
-    label = {"open": "مفتوح ⏳", "ok": "تم الشحن ✅", "no": "مرفوض ❌"}.get(rec.get("status"), "غير معروف")
-    bot.send_message(
-        ADMIN,
-        "🧾 " + oid + " — " + label + "\n"
-        "🎮 الباقة: " + PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-")) + "\n"
-        "💰 السعر: " + str(rec.get("amount") if rec.get("amount") is not None else "-") + " جنيه\n"
-        "🔢 ID اللاعب: " + str(rec.get("pubg") or "-") + "\n"
-        "📱 العميل: " + str(rec.get("wa") or "-") + "\n"
-        "🕒 وقت الطلب: " + str(rec.get("ts") or "-"),
-    )
+    bot.send_message(ADMIN, text)
 
 
 @bot.message_handler(commands=['disk'])
@@ -1577,6 +1691,14 @@ def all_cb(c):
     uid = c.from_user.id
     d = c.data
     cid = c.message.chat.id
+    if d.startswith("ord:") and uid == ADMIN:
+        # the pick-list a phone search sends back: one order per button
+        oid = d[4:]
+        with orders_lock:
+            rec = dict(orders.get(oid) or {})
+        bot.answer_callback_query(c.id)
+        bot.send_message(cid, bot_order_card(oid, rec) if rec else ("مفيش طلب بالرقم " + oid + " في السجل."))
+        return
     if is_site_order(d):
         if uid != ADMIN:
             bot.answer_callback_query(c.id, "الازرار دي للمتجر بس.", show_alert=True)
@@ -4997,6 +5119,30 @@ def delivery_probe():
     finally:
         with orders_lock:
             orders.pop(order_id, None)
+
+
+@app.get("/order-probe")
+def order_probe():
+    """Prove on the deployed service what /order answers, without Telegram.
+
+    Guarded like /lookup-probe: a token derived from APP_SECRET. It runs the
+    same function the command runs and returns the same text, so the search can
+    be checked on the live process for a TH- code or a phone number.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"order-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    q = (request.args.get("q") or "").strip()
+    if not q:
+        return {"ok": False, "error": "q"}, 400
+    try:
+        text, buttons = order_answer(q)
+    except Exception as e:
+        return {"ok": False, "error": repr(e)[:160]}, 500
+    return {"ok": True, "q": q, "text": text,
+            "buttons": [b[0] for b in (buttons or [])]}
 
 
 @app.get("/webhook")
