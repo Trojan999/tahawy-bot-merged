@@ -1657,21 +1657,19 @@ def admin_cmd(m):
 # Every number on a card is wrapped in <code>: Telegram copies a code span on
 # a tap, and a code span is not broken across lines, so a long id stays whole.
 def hcode(value):
-    """A value as plain escaped text - never a code span.
+    """A value exactly as it should read on his phone: plain text, nothing added.
 
-    Wrapping the numbers in <code> turned them grey monospace on his phone. The
-    card he pointed at as correct was plain text: Telegram detected the phone
-    numbers itself, which is what makes them blue and copyable. So the value is
-    escaped and sent as it is, with parse_mode HTML still on so free text from
-    a customer cannot inject markup.
+    The card he pointed at as correct was plain text with no tags and no
+    parse_mode at all. A card sent that way cannot inject markup, so nothing is
+    escaped either - escaping would print &amp; on the screen. The card is the
+    text and only the text.
     """
-    text = str(value if value not in (None, "") else "-")
-    return html.escape(text, quote=False)
+    return str(value if value not in (None, "") else "-")
 
 
 def hesc(value):
-    """Free text from an order, safe to put inside an HTML message."""
-    return html.escape(str(value if value not in (None, "") else "-"), quote=False)
+    """Free text from an order, as plain text: the card carries no markup."""
+    return str(value if value not in (None, "") else "-")
 
 
 def strip_tags(text):
@@ -1942,9 +1940,9 @@ def order_cmd(m):
         m2 = types.InlineKeyboardMarkup()
         for label, cb in buttons:
             m2.add(types.InlineKeyboardButton(label, callback_data=cb))
-        bot.send_message(ADMIN, text, reply_markup=m2, parse_mode="HTML")
+        bot.send_message(ADMIN, text, reply_markup=m2)
         return
-    bot.send_message(ADMIN, text, parse_mode="HTML")
+    bot.send_message(ADMIN, text)
 
 
 @bot.message_handler(commands=['disk'])
@@ -2050,8 +2048,7 @@ def all_cb(c):
             return
         with orders_lock:
             rec = dict(orders.get(oid) or {})
-        bot.send_message(cid, bot_order_card(oid, rec) if rec else ("مفيش طلب بالرقم " + oid + " في السجل."),
-                         parse_mode="HTML" if rec else None)
+        bot.send_message(cid, bot_order_card(oid, rec) if rec else ("مفيش طلب بالرقم " + oid + " في السجل."))
         return
     if d.startswith("sth:") and uid == ADMIN:
         # the take button on a site order's alert: the alerts stop and the name
@@ -2068,7 +2065,7 @@ def all_cb(c):
             after = copy_number_buttons(after, None, None)
             if base:
                 bot.edit_message_text((base + "\n\n" + stamp)[:4096], cid, c.message.message_id,
-                                      reply_markup=after, parse_mode="HTML")
+                                      reply_markup=after)
             else:
                 bot.send_message(cid, stamp)
         except Exception as e:
@@ -2190,10 +2187,10 @@ def all_cb(c):
                     after_markup = order_card_markup(order_id, taken=True)
                     if getattr(c.message, "caption", None) is not None:
                         bot.edit_message_caption((base + "\n\n" + stamp)[:1024], ADMIN, mid,
-                                                 reply_markup=after_markup, parse_mode="HTML")
+                                                 reply_markup=after_markup)
                     else:
                         bot.edit_message_text((base + "\n\n" + stamp)[:4096], ADMIN, mid,
-                                              reply_markup=after_markup, parse_mode="HTML")
+                                              reply_markup=after_markup)
                     marked = True
                 except Exception as e:
                     print("take stamp failed", mask_text(e, 120))
@@ -2586,11 +2583,11 @@ def send_admin(uid):
             state["admin_order_ids"].append(msg1.message_id)
         except: pass
     try:
-        msg2 = bot.send_photo(ADMIN, d["trans"], caption=cap, reply_markup=m, parse_mode="HTML")
+        msg2 = bot.send_photo(ADMIN, d["trans"], caption=cap, reply_markup=m)
         state["admin_order_ids"].append(msg2.message_id)
     except:
         try:
-            msg2 = bot.send_message(ADMIN, cap, reply_markup=m, parse_mode="HTML")
+            msg2 = bot.send_message(ADMIN, cap, reply_markup=m)
             state["admin_order_ids"].append(msg2.message_id)
         except: pass
     save_order_ids()
@@ -3334,17 +3331,17 @@ def _send_card_html(chat, text, reply_to, markup, order_id=None):
     HTML; only when that fails too does it go out plain. Every step is logged
     loudly, because a plain card is a card whose numbers cannot be copied.
     """
-    kw = {"reply_markup": markup, "parse_mode": "HTML"}
+    kw = {"reply_markup": markup}
     if reply_to:
         kw["reply_to_message_id"] = reply_to
         kw["allow_sending_without_reply"] = True
     try:
         msg = bot.send_message(chat, text, **kw)
-        note_card(order_id, "html")
+        note_card(order_id, "plain")
         return msg
     except Exception as e:
         err = repr(e)[:140]
-        rlog("CARD HTML SEND FAILED:", str(order_id), err)
+        rlog("CARD SEND FAILED - rebuilding from the record:", str(order_id), err)
     rebuilt = None
     if order_id:
         try:
@@ -3358,17 +3355,15 @@ def _send_card_html(chat, text, reply_to, markup, order_id=None):
         try:
             msg = bot.send_message(chat, rebuilt, **kw)
             rlog("CARD RESENT REBUILT FROM RECORD:", str(order_id))
-            note_card(order_id, "html", "rebuilt after html failure")
+            note_card(order_id, "plain", "rebuilt after a send failure")
             return msg
         except Exception as e3:
-            rlog("CARD REBUILT HTML FAILED TOO - going plain:",
+            rlog("CARD REBUILT SEND FAILED TOO:",
                  str(order_id), repr(e3)[:140])
-            note_card(order_id, "plain", "rebuilt html failed: " + repr(e3)[:60])
-            kw.pop("parse_mode", None)
-            return bot.send_message(chat, strip_tags(rebuilt), **kw)
-    note_card(order_id, "plain", "html failed: " + err[:60])
-    kw.pop("parse_mode", None)
-    return bot.send_message(chat, strip_tags(text), **kw)
+            note_card(order_id, "plain", "rebuilt send failed: " + repr(e3)[:60])
+            return bot.send_message(chat, rebuilt, **kw)
+    note_card(order_id, "plain", "send failed: " + err[:60])
+    return bot.send_message(chat, text, **kw)
 
 
 def send_queue_nudge(order_id, rec, minutes):
@@ -3959,7 +3954,7 @@ CLOSE_HOUR = 23
 
 # What /health reports, so a deploy can be proved from outside: the code that
 # answers is the code that was pushed, not the code someone meant to push.
-BUILD_MARKER = "2026-12-31 card: plain text so Telegram links the numbers, # before the code"
+BUILD_MARKER = "2026-12-31 card: plain text, no parse_mode, no tags, # before the code"
 
 
 def open_minutes_between(start_ts, end_ts):
@@ -4607,15 +4602,13 @@ def _send_admin_photo(text, photo, photo_type="image/jpeg", markup=None, order_i
         data = bytes(photo)
         tries = (
             ("photo", lambda: bot.send_photo(ADMIN, data, reply_markup=markup,
-                                             parse_mode="HTML",
                                              caption=(rebuilt_caption[0] or caption))),
             ("document", lambda: bot.send_document(ADMIN, ("proof.jpg", data),
-                                                   reply_markup=markup, parse_mode="HTML",
+                                                   reply_markup=markup,
                                                    caption=(rebuilt_caption[0] or caption))),
         )
     else:
         tries = (("photo-id", lambda: bot.send_photo(ADMIN, photo, reply_markup=markup,
-                                                     parse_mode="HTML",
                                                      caption=(rebuilt_caption[0] or caption))),)
     for name, call in tries:
         try:
