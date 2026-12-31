@@ -1629,8 +1629,10 @@ def site_time_ar(value):
 def site_order_card_admin(code, rec):
     """One website order as the admin needs it: what, how much, for whom, when.
 
-    Every number is a copyable code span, and the free text from the site is
-    escaped: the card is sent with parse_mode HTML.
+    Every number is a copyable code span on a line of its own: a number wrapped
+    in Arabic text reorders under bidi, and «(الاسم مش متأكد - راجع الـ ID)» came
+    out on his phone as «راجع الـ) ID». The name warning therefore sits on a line
+    of its own, with no number inside it.
     """
     st = SITE_STATUS_AR.get(str(rec.get("status") or ""), str(rec.get("status") or "-"))
     lines = ["🧾 أوردر " + hcode(code) + " — " + hesc(st),
@@ -1639,11 +1641,15 @@ def site_order_card_admin(code, rec):
              "🔢 ID اللاعب: " + hcode(rec.get("playerId") or "-")]
     if rec.get("playerName"):
         lines.append("👤 الاسم: " + hesc(rec.get("playerName")))
+    else:
+        lines.append("⚠️ الاسم مش متأكد — راجع الـ ID")
     lines.append("💳 الدفع: " + hesc(rec.get("paymentLabel") or rec.get("paymentId") or "-"))
+    if rec.get("paymentAddress"):
+        lines.append("🏦 محفظة المتجر: " + hcode(rec.get("paymentAddress")))
     if rec.get("walletNumber"):
-        lines.append("📱 المحفظة اللي حوّل منها: " + hcode(rec.get("walletNumber")))
+        lines.append("📱 المحوّل من: " + hcode(rec.get("walletNumber")))
     if rec.get("createdAt"):
-        lines.append("🕒 وقت الطلب: " + hesc(site_time_ar(rec.get("createdAt"))))
+        lines.append("🕒 وقت الطلب: " + hcode(site_time_ar(rec.get("createdAt"))))
     if rec.get("proof"):
         lines.append("📸 صورة التحويل: موجودة")
     if rec.get("note"):
@@ -1662,8 +1668,8 @@ def bot_order_card(oid, rec):
             "🎮 الباقة: " + hesc(PRODUCT_LABEL.get(rec.get("pkg"), str(rec.get("pkg") or "-"))) + "\n"
             "💰 السعر: " + hcode(rec.get("amount") if rec.get("amount") is not None else "-") + " جنيه\n"
             "🔢 ID اللاعب: " + hcode(rec.get("pubg") or "-") + "\n"
-            "📱 العميل: " + hcode(phone) + "\n"
-            "🕒 وقت الطلب: " + hesc(rec.get("ts") or "-"))
+            "📱 المحوّل من: " + hcode(phone) + "\n"
+            "🕒 وقت الطلب: " + hcode(rec.get("ts") or "-"))
 
 
 def orders_by_phone(digits):
