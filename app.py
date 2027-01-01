@@ -3323,7 +3323,36 @@ def note_card(order_id, mode, note=""):
         pass
 
 
-def _send_card_html(chat, text, reply_to, markup, order_id=None):
+def player_entity(text, player_id):
+    """Telegram entities that make the player id render like a phone number.
+
+    The card itself stays literal text with no parse_mode, so nothing in a
+    customer's name can inject markup. The id is marked with a phone_number
+    entity instead: exact offsets, no guessing, and the client draws it the same
+    blue it draws the wallet numbers. Offsets are UTF-16 code units, which is
+    what Telegram counts.
+    """
+    pid = str(player_id or "").strip()
+    if not pid or pid == "-":
+        return None
+    idx = str(text or "").find(pid)
+    if idx < 0:
+        return None
+    off = len(str(text)[:idx].encode("utf-16-le")) // 2
+    ln = len(pid.encode("utf-16-le")) // 2
+    ent_cls = getattr(types, "MessageEntity", None)
+    if ent_cls is not None:
+        return [ent_cls(type="phone_number", offset=off, length=ln)]
+    # A test harness can stand in a bare telebot module; the shape is the same.
+    class _Ent:
+        def __init__(self, **kw):
+            self.type = kw.get("type")
+            self.offset = kw.get("offset")
+            self.length = kw.get("length")
+    return [_Ent(type="phone_number", offset=off, length=ln)]
+
+
+def _send_card_html(chat, text, reply_to, markup, order_id=None, entities=None):
     """Send a card as HTML, and rebuild it from the record if Telegram refuses.
 
     The card carries <code> spans so every number copies on a tap. If the markup
@@ -3332,6 +3361,8 @@ def _send_card_html(chat, text, reply_to, markup, order_id=None):
     loudly, because a plain card is a card whose numbers cannot be copied.
     """
     kw = {"reply_markup": markup}
+    if entities:
+        kw["entities"] = entities
     if reply_to:
         kw["reply_to_message_id"] = reply_to
         kw["allow_sending_without_reply"] = True
@@ -3399,7 +3430,8 @@ def send_queue_nudge(order_id, rec, minutes):
     if mid:
         try:
             res = _send_card_html(ADMIN, text, mid, order_card_markup(order_id),
-                                  order_id=order_id)
+                                  order_id=order_id,
+                                  entities=player_entity(text, rec.get("pubg")))
             sent = True
             # Telegram answers with reply_to_message only when the quote was
             # really attached; without it the message went out plain.
@@ -3414,7 +3446,8 @@ def send_queue_nudge(order_id, rec, minutes):
     if not sent:
         try:
             res = _send_card_html(ADMIN, text, None, order_card_markup(order_id),
-                                  order_id=order_id)
+                                  order_id=order_id,
+                                  entities=player_entity(text, rec.get("pubg")))
             note_nudge(order_id, "plain", None)
             ensure_order_buttons(res, order_card_markup(order_id), order_id)
         except Exception as e:
@@ -3596,7 +3629,8 @@ def send_site_nudge(code, rec, minutes):
             reply_to = None
     markup = copy_number_buttons(markup, rec.get("playerId"), rec.get("walletNumber"))
     try:
-        msg = _send_card_html(ADMIN, text, reply_to, markup, order_id=code)
+        msg = _send_card_html(ADMIN, text, reply_to, markup, order_id=code,
+                              entities=player_entity(text, rec.get("playerId")))
     except Exception as e:
         note_nudge(code, "site send failed", None, repr(e))
         return False
@@ -4588,7 +4622,8 @@ def _photo_file_id(msg):
     return None
 
 
-def _send_admin_photo(text, photo, photo_type="image/jpeg", markup=None, order_id=None):
+def _send_admin_photo(text, photo, photo_type="image/jpeg", markup=None, order_id=None,
+                      entities=None):
     """The proof photo, tried until one route lands, and logged either way.
 
     Telegram keeps the file, so the message this returns is the durable copy of
@@ -4597,18 +4632,22 @@ def _send_admin_photo(text, photo, photo_type="image/jpeg", markup=None, order_i
     caller puts "photo missing" on the card instead of sending it looking whole.
     """
     caption = text[:1024]
+    caption_entities = entities
     rebuilt_caption = [None]
     if isinstance(photo, (bytes, bytearray)):
         data = bytes(photo)
         tries = (
             ("photo", lambda: bot.send_photo(ADMIN, data, reply_markup=markup,
+                                             caption_entities=caption_entities,
                                              caption=(rebuilt_caption[0] or caption))),
             ("document", lambda: bot.send_document(ADMIN, ("proof.jpg", data),
                                                    reply_markup=markup,
+                                                   caption_entities=caption_entities,
                                                    caption=(rebuilt_caption[0] or caption))),
         )
     else:
         tries = (("photo-id", lambda: bot.send_photo(ADMIN, photo, reply_markup=markup,
+                                                     caption_entities=caption_entities,
                                                      caption=(rebuilt_caption[0] or caption))),)
     for name, call in tries:
         try:
@@ -4654,6 +4693,7 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
     """Post the WhatsApp order into the admin chat the panel lives in."""
     # The card is always rebuilt from the record: a caller's older text can be
     # an old format, and a live card must never come from stale wording.
+    rec_now = {}
     if order_id:
         try:
             with orders_lock:
@@ -4668,7 +4708,8 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
         markup = order_card_markup(order_id)
         sent = None
         if photo:
-            sent = _send_admin_photo(text, photo, photo_type, markup, order_id)
+            sent = _send_admin_photo(text, photo, photo_type, markup, order_id,
+                                     entities=player_entity(text, rec_now.get("pubg")))
         if sent is None:
             body = text
             if photo:
@@ -4677,7 +4718,8 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
                 body += "\n⚠️ صورة التحويل مش مرفقة — اطلبها من العميل"
             # Same rule as every other card: if the HTML is refused, rebuild the
             # card from the record and send it again - never settle for plain.
-            sent = _send_card_html(ADMIN, body, None, markup, order_id=order_id)
+            sent = _send_card_html(ADMIN, body, None, markup, order_id=order_id,
+                                   entities=player_entity(body, rec_now.get("pubg")))
         ensure_order_buttons(sent, markup, order_id)
         # Record the message so the admin chat's own cleanup can delete the
         # oldest orders later - WhatsApp orders used to be invisible to it.
@@ -6127,12 +6169,17 @@ def card_probe():
                 "caption_code_entities": kinds.count("code"),
                 "caption_has_literal_tags": ("<code>" in cap or "</code>" in cap),
                 "sent_caption": prefix + body}
+    sent_entities = player_entity(prefix + body, rec.get("playerId"))
     try:
-        msg = _send_card_html(ADMIN, prefix + body, None, markup, order_id=code)
+        msg = _send_card_html(ADMIN, prefix + body, None, markup, order_id=code,
+                              entities=sent_entities)
     except Exception as e:
         return {"ok": False, "error": repr(e)[:160]}, 500
     return {"ok": True, "kind": kind, "code": code,
-            "mid": getattr(msg, "message_id", None), "text": prefix + body}
+            "mid": getattr(msg, "message_id", None), "text": prefix + body,
+            "entities_sent": json.dumps([
+                {"type": e.type, "offset": e.offset, "length": e.length}
+                for e in (sent_entities or [])])}
 
 
 @app.get("/nudge-test")
