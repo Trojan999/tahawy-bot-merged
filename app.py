@@ -6425,10 +6425,7 @@ def card_probe():
         labels = []
     return {"ok": True, "kind": kind, "code": code,
             "mid": getattr(msg, "message_id", None), "text": prefix + body,
-            "buttons": labels,
-            "entities_sent": json.dumps([
-                {"type": e.type, "offset": e.offset, "length": e.length}
-                for e in (sent_entities or [])])}
+            "buttons": labels}
 
 
 @app.get("/nudge-test")
