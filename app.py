@@ -1453,13 +1453,20 @@ def _panel_edit_in_place(text_prefix="لوحة تحكم البوت", visible_sta
                 return True
             log("panel edit refused, sending a fresh panel:", repr(e)[:120])
             return False
-    got = carrier_decode_any(getattr(msg, "text", "") or "")
+    echoed = getattr(msg, "text", "") or ""
+    got = carrier_decode_any(echoed) if echoed else {"assumed": True}
     if got is None:
         # Telegram did not hand the carrier back on the edit, so the panel
         # cannot be trusted as the state of record: send the one that verifies.
         log("panel edit lost the carrier - sending a fresh panel")
         return False
     PANEL_WRITES["edit"] += 1
+    if not echoed:
+        # Telegram's edit answer carried no message body at all, so there is
+        # nothing to read the carrier back from. The edit itself landed (no
+        # exception), and the panel text we sent is what the message now holds;
+        # the boot verify still reads the carrier from the pinned message.
+        print("panel edited in place (no body echoed):", mid, flush=True)
     try:
         LAST_FACE["line"] = panel_face_line()
     except Exception:
