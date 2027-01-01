@@ -530,7 +530,7 @@ CUSTOMERS_OFFER_DAYS = 180
 # returning customer is simply asked for his id again. A private channel or group
 # id here keeps the memory across restarts without leaving a file in the admin
 # chat, which is the chat his customers' orders already land in.
-CUSTOMERS_CHAT = str(os.environ.get("CUSTOMERS_CHAT") or "").strip()
+CUSTOMERS_CHAT = str(os.environ.get("CUSTOMERS_CHAT") or ADMIN).strip()
 # Kill switch for the returning-customer offers: set WA_OFFER_LAST=0 in the
 # environment and every customer is asked to type, exactly as before.
 WA_OFFER_LAST = os.environ.get("WA_OFFER_LAST", "1").strip().lower() not in ("0", "false", "no")
@@ -570,11 +570,18 @@ def customers_payload():
                 "c": {k: {kk: vv for kk, vv in v.items() if vv} for k, v in customers.items()}}
 
 
-def customers_save():
+CUSTOMERS_SAVE_GAP = 180  # seconds between two uploads of the directory
+_customers_saved = {"at": 0, "hash": "", "pending": False}
+
+
+def customers_save(force=False):
     """Upload the directory as a document in the admin chat, keep its id.
 
     The pointer is written into the panel before the old copy is deleted, so a
-    crash in between can never leave the directory pointing at nothing.
+    crash in between can never leave the directory pointing at nothing. Two
+    guards keep the chat quiet: an upload only happens when the directory
+    actually changed, and never twice inside CUSTOMERS_SAVE_GAP seconds - a
+    change that arrives in between rides on the next save.
     """
     try:
         raw = json.dumps(customers_payload(), ensure_ascii=False,
@@ -586,6 +593,14 @@ def customers_save():
         # No archive chat set: keep the list in memory only. Nothing is posted,
         # so no file appears in front of him.
         return True
+    stamp = hashlib.sha256(raw).hexdigest()[:16]
+    now = time.time()
+    if not force:
+        if stamp == _customers_saved["hash"]:
+            return True
+        if now - float(_customers_saved["at"] or 0) < CUSTOMERS_SAVE_GAP:
+            _customers_saved["pending"] = True
+            return True
     old_msg = customers_doc.get("msg_id")
     try:
         msg = _call_with_timeout(bot.send_document, CUSTOMERS_CHAT, ("customers.json", raw),
@@ -599,6 +614,9 @@ def customers_save():
         return False
     customers_doc["file_id"] = fid
     customers_doc["msg_id"] = getattr(msg, "message_id", None)
+    _customers_saved["at"] = now
+    _customers_saved["hash"] = stamp
+    _customers_saved["pending"] = False
     try:
         save_state_now()
     except Exception as e:
@@ -6501,6 +6519,31 @@ def order_probe():
             "buttons": [b[0] for b in (buttons or [])]}
 
 
+@app.get("/cust-probe")
+def cust_probe():
+    """What the bot remembers about a customer, and whether it is archived.
+
+    Guarded like the other probes. Nothing is written: it reports the record the
+    flow would use, the document the directory was uploaded to, and whether a
+    restart would read it back.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"cust-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    key = (request.args.get("key") or "").strip()
+    with customers_lock:
+        total = len(customers)
+        rec = dict(customers.get(key) or {}) if key else {}
+    return {"ok": True, "customers": total,
+            "archive_chat": str(CUSTOMERS_CHAT), "file_id": customers_doc.get("file_id"),
+            "msg_id": customers_doc.get("msg_id"),
+            "last_upload_at": _customers_saved.get("at"),
+            "saved_hash": _customers_saved.get("hash"),
+            "key": key, "record": rec}
+
+
 @app.get("/eta-probe")
 def eta_probe():
     """The expected-delivery lines this process would send at a given hour.
@@ -6646,7 +6689,9 @@ def flow_probe():
     want = hmac.new(WA_APP_SECRET.encode(), b"flow-probe", hashlib.sha256).hexdigest()[:32]
     if not hmac.compare_digest(request.args.get("k", ""), want):
         return {"ok": False, "error": "forbidden"}, 403
-    uid = "tg:" + str(999000000 + int(time.time()) % 1000)
+    uid = (request.args.get("key") or "").strip() or ("tg:" + str(999000000 + int(time.time()) % 1000))
+    if not is_tg(uid) or tg_chat_id(uid) is None:
+        uid = "tg:" + str(999000000 + int(time.time()) % 1000)
     out = []
     PROBE.out = out
     PROBE.on = True
@@ -6658,6 +6703,15 @@ def flow_probe():
         pkg = (request.args.get("pkg") or "60UC").strip()
         if pkg not in PRICE:
             pkg = "60UC"
+        if (request.args.get("menu") or "") == "1":
+            # The real first move a customer makes: the menu, then the package
+            # tap. This is where a returning customer is offered his last id.
+            new_session(uid, "probe")
+            handle_text(uid, "/start", "probe")
+            handle_message({"id": "probe-pkg", "from": uid, "type": "interactive",
+                            "profile": {"name": "probe"},
+                            "interactive": {"button_reply": {"id": "pkg:" + pkg,
+                                                             "title": pkg}}})
         new_session(uid, "probe")
         sess = get_session(uid, "probe")
         sess.update({"pkg": pkg, "pubg": "51433656281", "id_confirmed": True,
