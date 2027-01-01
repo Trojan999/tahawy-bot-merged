@@ -2751,12 +2751,12 @@ def send_admin(uid):
     cap += "🎮 الباقة: " + hcode(d["pkg"]) + "\n"
     cap += "👤 الاسم: " + hcode(d.get("name", "-")) + "\n"
     cap += "🆔 اليوزر: " + hesc(un_txt) + "\n"
-    cap += "🔢 ID اللاعب: " + hcode(d.get("pubg", "-")) + "\n"
+    cap += "🔢 ID اللاعب: " + htel(d.get("pubg", "-")) + "\n"
     if d.get("pending_name"):
         cap += "🎮 الاسم في اللعبة: " + hcode(d["pending_name"]) + "\n"
     cap += "💳 الدفع: " + hcode(d["method"]) + "\n"
     if d["method"] == "cash":
-        cap += "📱 المحوّل من: " + hcode(d.get("sender", "-")) + "\n"
+        cap += "📱 المحوّل من: " + htel(d.get("sender", "-")) + "\n"
     m = types.InlineKeyboardMarkup()
     m.add(btn("✅ نعم تم الشحن", "confirm_" + str(uid)))
     m.add(btn("❌ رفض", "reject_" + str(uid)))
@@ -4251,9 +4251,9 @@ def delivery_confirmation_text(order_id):
     pid = str(rec.get("pubg") or "-")
     return (
         "✅ تم شحن طلبك\n"
-        "🆔 الطلب: " + hcode(order_id) + "\n"
+        "🆔 الطلب: " + htel(order_id) + "\n"
         "🎮 الباقة: " + hcode(PRODUCT_LABEL.get(pkg, pkg)) + "\n"
-        "🔢 ID اللاعب: " + hcode(pid) + "\n"
+        "🔢 ID اللاعب: " + htel(pid) + "\n"
         "🕒 وقت التسليم: " + clock_ar() + "\n\n"
         "لو ناقصك أي حاجة ابعتلنا هنا."
     )
@@ -5039,6 +5039,9 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
     """Post the WhatsApp order into the admin chat the panel lives in."""
     # The card is always rebuilt from the record: a caller's older text can be
     # an old format, and a live card must never come from stale wording.
+    # The text the caller built, before the rebuild: the probe reports both, so
+    # "the card he was looking at" can be answered for either path.
+    probe_capture("card as built", text)
     rec_now = {}
     if order_id:
         try:
@@ -5567,11 +5570,11 @@ def finish_order(wa_id, s, sender, name=""):
         head_line
         + (hesc(warn) + "\n" if warn else "")
         + "💳 الدفع: لم يتم إرسال الأموال — العميل بعت صورة تحويل بس\n"
-        + "🆔 رقم الطلب: " + hcode(order_id) + "\n"
+        + "🆔 رقم الطلب: " + htel(order_id) + "\n"
         + "🎮 الباقة: " + hcode(PRODUCT_LABEL.get(s['pkg'], s['pkg'])) + "\n"
         + "💰 السعر: " + hcode(PRICE[s['pkg']]) + " جنيه\n"
-        + "🔢 ID اللاعب: " + hcode(s['pubg']) + "\n"
-        + "📱 الرقم اللي حوّل منه: " + hcode(sender) + "\n"
+        + "🔢 ID اللاعب: " + htel(s['pubg']) + "\n"
+        + "📱 الرقم اللي حوّل منه: " + htel(sender) + "\n"
         + contact_line
     )
     # No empty label on the card: a line with nothing in it is noise on a
