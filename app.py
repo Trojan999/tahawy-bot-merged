@@ -2045,14 +2045,13 @@ def _decide_card(c, order_id, line):
     try:
         base = cap if cap is not None else (c.message.text or "")
         body = (str(base) + "\n\n" + line)[:1024 if cap is not None else 4096]
-        ents = card_entities_for(body, order_id)
         if cap is not None:
             bot.edit_message_caption(body, c.message.chat.id, c.message.message_id,
-                                     reply_markup=empty, caption_entities=ents)
+                                     reply_markup=empty)
         else:
             bot.edit_message_text(body, c.message.chat.id, c.message.message_id,
-                                  reply_markup=empty, entities=ents)
-        note_card(order_id, "plain", "decided card", entities=ents, text=body)
+                                  reply_markup=empty)
+        note_card(order_id, "plain", "decided card", text=body)
     except Exception as e:
         rlog("decide card edit failed:", str(order_id), repr(e)[:120])
 
@@ -2071,15 +2070,14 @@ def _finish_card(c, line):
         base = c.message.caption if c.message.caption is not None else (c.message.text or "")
         body = (str(base) + "\n\n⚠️ " + line)[:1024 if c.message.caption is not None else 4096]
         code = (c.data.split(":", 1)[1] if ":" in c.data else "").upper()
-        ents = card_entities_for(body, code)
         empty = types.InlineKeyboardMarkup()
         if c.message.caption is not None:
             bot.edit_message_caption(body, c.message.chat.id, c.message.message_id,
-                                     reply_markup=empty, caption_entities=ents)
+                                     reply_markup=empty)
         else:
             bot.edit_message_text(body, c.message.chat.id, c.message.message_id,
-                                  reply_markup=empty, entities=ents)
-        note_card(code, "plain", "finished card", entities=ents, text=body)
+                                  reply_markup=empty)
+        note_card(code, "plain", "finished card", text=body)
     except Exception as e:
         rlog("finish card edit failed:", repr(e)[:100])
 
@@ -2178,10 +2176,9 @@ def all_cb(c):
             after = copy_number_buttons(after, None, None)
             if base:
                 stamped = (base + "\n\n" + stamp)[:4096]
-                ents = card_entities_for(stamped, code)
                 bot.edit_message_text(stamped, cid, c.message.message_id,
-                                      reply_markup=after, entities=ents)
-                note_card(code, "plain", "take stamp", entities=ents, text=stamped)
+                                      reply_markup=after)
+                note_card(code, "plain", "take stamp", text=stamped)
             else:
                 bot.send_message(cid, stamp)
         except Exception as e:
@@ -2303,19 +2300,14 @@ def all_cb(c):
                     after_markup = order_card_markup(order_id, taken=True)
                     if getattr(c.message, "caption", None) is not None:
                         stamped = (base + "\n\n" + stamp)[:1024]
-                        ents = card_entities_for(stamped, order_id)
                         bot.edit_message_caption(stamped, ADMIN, mid,
-                                                 reply_markup=after_markup,
-                                                 caption_entities=ents)
-                        note_card(order_id, "plain", "take stamp", entities=ents,
-                                  text=stamped)
+                                                 reply_markup=after_markup)
+                        note_card(order_id, "plain", "take stamp", text=stamped)
                     else:
                         stamped = (base + "\n\n" + stamp)[:4096]
-                        ents = card_entities_for(stamped, order_id)
                         bot.edit_message_text(stamped, ADMIN, mid,
-                                              reply_markup=after_markup, entities=ents)
-                        note_card(order_id, "plain", "take stamp", entities=ents,
-                                  text=stamped)
+                                              reply_markup=after_markup)
+                        note_card(order_id, "plain", "take stamp", text=stamped)
                     marked = True
                 except Exception as e:
                     print("take stamp failed", mask_text(e, 120))
@@ -3512,8 +3504,15 @@ def card_entities(text, code=None, player_id=None, wallet=None, sender=None):
     return ents or None
 
 
+# Off: a message that carries our entities stops the client colouring the
+# numbers itself, and the plain card is the one that drew them blue.
+CARD_ENTITIES_ON = False
+
+
 def card_entities_for(text, code):
     """The entities for a card about this order, looked up from its record."""
+    if not CARD_ENTITIES_ON:
+        return None
     code = str(code or "").strip()
     pid = wallet = sender = None
     if code.upper().startswith("TH"):
@@ -3571,8 +3570,6 @@ def _send_card_html(chat, text, reply_to, markup, order_id=None, entities=None):
     loudly, because a plain card is a card whose numbers cannot be copied.
     """
     kw = {"reply_markup": markup}
-    if entities:
-        kw["entities"] = entities
     if reply_to:
         kw["reply_to_message_id"] = reply_to
         kw["allow_sending_without_reply"] = True
@@ -4842,7 +4839,7 @@ def _send_admin_photo(text, photo, photo_type="image/jpeg", markup=None, order_i
     caller puts "photo missing" on the card instead of sending it looking whole.
     """
     caption = text[:1024]
-    caption_entities = entities
+    caption_entities = None
     rebuilt_caption = [None]
     if isinstance(photo, (bytes, bytearray)):
         data = bytes(photo)
@@ -6379,11 +6376,24 @@ def card_probe():
                 "caption_code_entities": kinds.count("code"),
                 "caption_has_literal_tags": ("<code>" in cap or "</code>" in cap),
                 "sent_caption": prefix + body}
-    sent_entities = card_entities(prefix + body, code, rec.get("playerId"),
-                                  rec.get("paymentAddress"), rec.get("walletNumber"))
+    # The experiment: the player id as a tel: anchor with parse_mode on. The
+    # question it answers is whether the client still colours the two wallet
+    # numbers by itself once markup is being parsed.
+    if (request.args.get("tel") or "") == "1":
+        pid = str(rec.get("playerId") or "")
+        shown = prefix + body
+        if pid:
+            shown = shown.replace(pid, '<a href="tel:' + pid + '">' + pid + "</a>", 1)
+        try:
+            msg = bot.send_message(ADMIN, shown, reply_markup=markup,
+                                   parse_mode="HTML")
+        except Exception as e:
+            return {"ok": False, "error": repr(e)[:160]}, 500
+        return {"ok": True, "kind": "tel", "code": code,
+                "mid": getattr(msg, "message_id", None), "text": shown,
+                "parse_mode": "HTML", "entities_sent": None}
     try:
-        msg = _send_card_html(ADMIN, prefix + body, None, markup, order_id=code,
-                              entities=sent_entities)
+        msg = _send_card_html(ADMIN, prefix + body, None, markup, order_id=code)
     except Exception as e:
         return {"ok": False, "error": repr(e)[:160]}, 500
     try:
