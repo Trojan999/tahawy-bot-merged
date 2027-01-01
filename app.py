@@ -1244,6 +1244,7 @@ PANEL_WRITES = {"edit": 0, "send": 0}
 # What the panel message says above its buttons. The store's announcement is a
 # button row of its own, so this is only a heading - and the place the state
 # carrier rides, which is what a restart reads the panel back from.
+SHOP_LINK = "https://t.me/tahawy_store_bot"
 PANEL_HEADER = "🎛 لوحة التحكم"
 PANEL_FOOTER = "▫️"
 
@@ -1707,12 +1708,31 @@ def hcode(value):
     escaped either - escaping would print &amp; on the screen. The card is the
     text and only the text.
     """
-    return str(value if value not in (None, "") else "-")
+    return html.escape(str(value if value not in (None, "") else "-"), quote=False)
 
 
 def hesc(value):
-    """Free text from an order, as plain text: the card carries no markup."""
-    return str(value if value not in (None, "") else "-")
+    """Free text from an order, safe inside an HTML card."""
+    return html.escape(str(value if value not in (None, "") else "-"), quote=False)
+
+
+def htel(value):
+    """A number as a link the client draws blue everywhere.
+
+    A text_link is a link in every Telegram client, whatever that client would
+    have detected by itself, so the numbers the shop taps are links here.
+    """
+    text = str(value if value not in (None, "") else "-")
+    digits = re.sub(r"[^0-9+]", "", text)
+    if not digits:
+        return hcode(text)
+    return '<a href="tel:' + html.escape(digits, quote=True) + '">' + hcode(text) + "</a>"
+
+
+def hlink_code(code):
+    """The order code as a link, with its # inside the link text."""
+    text = "#" + str(code or "-")
+    return '<a href="' + SHOP_LINK + '">' + hcode(text) + "</a>"
 
 
 def strip_tags(text):
@@ -1800,19 +1820,19 @@ def site_order_card_admin(code, rec):
     of its own, with no number inside it.
     """
     st = SITE_STATUS_AR.get(str(rec.get("status") or ""), str(rec.get("status") or "-"))
-    lines = ["🧾 أوردر #" + hcode(code) + " — " + hesc(st),
+    lines = ["🧾 أوردر " + hlink_code(code) + " — " + hesc(st),
              "🎮 الباقة: " + hcode(rec.get("packageTitle") or rec.get("packageId") or "-"),
              "💰 السعر: " + hcode(rec.get("price") if rec.get("price") is not None else "-") + " جنيه",
-             "🔢 ID اللاعب: " + hcode(rec.get("playerId") or "-")]
+             "🔢 ID اللاعب: " + htel(rec.get("playerId") or "-")]
     if rec.get("playerName"):
         lines.append("👤 الاسم: " + hcode(rec.get("playerName")))
     else:
         lines.append("⚠️ الاسم مش متأكد — راجع الـ ID")
     lines.append("💳 الدفع: " + hcode(rec.get("paymentLabel") or rec.get("paymentId") or "-"))
     if rec.get("paymentAddress"):
-        lines.append("🏦 محفظة المتجر: " + hcode(rec.get("paymentAddress")))
+        lines.append("🏦 محفظة المتجر: " + htel(rec.get("paymentAddress")))
     if rec.get("walletNumber"):
-        lines.append("📱 المحوّل من: " + hcode(rec.get("walletNumber")))
+        lines.append("📱 المحوّل من: " + htel(rec.get("walletNumber")))
     if rec.get("createdAt"):
         lines.append("🕒 وقت الطلب: " + hcode(site_time_ar(rec.get("createdAt"))))
     if rec.get("proof"):
@@ -2047,11 +2067,11 @@ def _decide_card(c, order_id, line):
         body = (str(base) + "\n\n" + line)[:1024 if cap is not None else 4096]
         if cap is not None:
             bot.edit_message_caption(body, c.message.chat.id, c.message.message_id,
-                                     reply_markup=empty)
+                                     reply_markup=empty, parse_mode="HTML")
         else:
             bot.edit_message_text(body, c.message.chat.id, c.message.message_id,
-                                  reply_markup=empty)
-        note_card(order_id, "plain", "decided card", text=body)
+                                  reply_markup=empty, parse_mode="HTML")
+        note_card(order_id, "html", "decided card", text=body)
     except Exception as e:
         rlog("decide card edit failed:", str(order_id), repr(e)[:120])
 
@@ -2073,11 +2093,11 @@ def _finish_card(c, line):
         empty = types.InlineKeyboardMarkup()
         if c.message.caption is not None:
             bot.edit_message_caption(body, c.message.chat.id, c.message.message_id,
-                                     reply_markup=empty)
+                                     reply_markup=empty, parse_mode="HTML")
         else:
             bot.edit_message_text(body, c.message.chat.id, c.message.message_id,
-                                  reply_markup=empty)
-        note_card(code, "plain", "finished card", text=body)
+                                  reply_markup=empty, parse_mode="HTML")
+        note_card(code, "html", "finished card", text=body)
     except Exception as e:
         rlog("finish card edit failed:", repr(e)[:100])
 
@@ -2177,8 +2197,8 @@ def all_cb(c):
             if base:
                 stamped = (base + "\n\n" + stamp)[:4096]
                 bot.edit_message_text(stamped, cid, c.message.message_id,
-                                      reply_markup=after)
-                note_card(code, "plain", "take stamp", text=stamped)
+                                      reply_markup=after, parse_mode="HTML")
+                note_card(code, "html", "take stamp", text=stamped)
             else:
                 bot.send_message(cid, stamp)
         except Exception as e:
@@ -2301,13 +2321,15 @@ def all_cb(c):
                     if getattr(c.message, "caption", None) is not None:
                         stamped = (base + "\n\n" + stamp)[:1024]
                         bot.edit_message_caption(stamped, ADMIN, mid,
-                                                 reply_markup=after_markup)
-                        note_card(order_id, "plain", "take stamp", text=stamped)
+                                                 reply_markup=after_markup,
+                                                 parse_mode="HTML")
+                        note_card(order_id, "html", "take stamp", text=stamped)
                     else:
                         stamped = (base + "\n\n" + stamp)[:4096]
                         bot.edit_message_text(stamped, ADMIN, mid,
-                                              reply_markup=after_markup)
-                        note_card(order_id, "plain", "take stamp", text=stamped)
+                                              reply_markup=after_markup,
+                                              parse_mode="HTML")
+                        note_card(order_id, "html", "take stamp", text=stamped)
                     marked = True
                 except Exception as e:
                     print("take stamp failed", mask_text(e, 120))
@@ -3569,13 +3591,13 @@ def _send_card_html(chat, text, reply_to, markup, order_id=None, entities=None):
     HTML; only when that fails too does it go out plain. Every step is logged
     loudly, because a plain card is a card whose numbers cannot be copied.
     """
-    kw = {"reply_markup": markup}
+    kw = {"reply_markup": markup, "parse_mode": "HTML"}
     if reply_to:
         kw["reply_to_message_id"] = reply_to
         kw["allow_sending_without_reply"] = True
     try:
         msg = bot.send_message(chat, text, **kw)
-        note_card(order_id, "plain", entities=entities, text=text)
+        note_card(order_id, "html", entities=entities, text=text)
         return msg
     except Exception as e:
         err = repr(e)[:140]
@@ -3593,7 +3615,7 @@ def _send_card_html(chat, text, reply_to, markup, order_id=None, entities=None):
         try:
             msg = bot.send_message(chat, rebuilt, **kw)
             rlog("CARD RESENT REBUILT FROM RECORD:", str(order_id))
-            note_card(order_id, "plain", "rebuilt after a send failure")
+            note_card(order_id, "html", "rebuilt after a send failure")
             return msg
         except Exception as e3:
             rlog("CARD REBUILT SEND FAILED TOO:",
@@ -4840,22 +4862,23 @@ def _send_admin_photo(text, photo, photo_type="image/jpeg", markup=None, order_i
     """
     caption = text[:1024]
     caption_entities = None
+    photo_kw = {"parse_mode": "HTML"}
     rebuilt_caption = [None]
     if isinstance(photo, (bytes, bytearray)):
         data = bytes(photo)
         tries = (
             ("photo", lambda: bot.send_photo(ADMIN, data, reply_markup=markup,
-                                             caption_entities=caption_entities,
-                                             caption=(rebuilt_caption[0] or caption))),
+                                             caption=(rebuilt_caption[0] or caption),
+                                             **photo_kw)),
             ("document", lambda: bot.send_document(ADMIN, ("proof.jpg", data),
                                                    reply_markup=markup,
-                                                   caption_entities=caption_entities,
-                                                   caption=(rebuilt_caption[0] or caption))),
+                                                   caption=(rebuilt_caption[0] or caption),
+                                                   **photo_kw)),
         )
     else:
         tries = (("photo-id", lambda: bot.send_photo(ADMIN, photo, reply_markup=markup,
-                                                     caption_entities=caption_entities,
-                                                     caption=(rebuilt_caption[0] or caption))),)
+                                                     caption=(rebuilt_caption[0] or caption),
+                                                     **photo_kw)),)
     for name, call in tries:
         try:
             msg = call()
