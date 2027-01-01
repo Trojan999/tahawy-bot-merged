@@ -2667,10 +2667,25 @@ def txt_h(m):
             elif num_flag:
                 asked = int(digits(words[1]).strip())
             count = max(1, min(asked, cap))
+            # The two messages in this chat that are not chat, they are memory:
+            # the pinned panel carries the state of record (orders, sessions,
+            # switches) and the customers document is the directory. Neither is
+            # ever a deletion candidate, whatever number he asks for.
+            protected = set()
+            try:
+                if state.get("panel_msg_id"):
+                    protected.add(int(state["panel_msg_id"]))
+                if customers_doc.get("msg_id"):
+                    protected.add(int(customers_doc["msg_id"]))
+            except Exception as e:
+                rlog("delete protect list failed", repr(e)[:100])
             gone = 0
             missed = 0
             streak = 0
             for mid in range(target, max(0, target - count), -1):
+                if mid in protected:
+                    # Skipped, not counted: it is not a message, it is the store.
+                    continue
                 try:
                     bot.delete_message(ADMIN, mid)
                     gone += 1
