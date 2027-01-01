@@ -2639,12 +2639,14 @@ def txt_h(m):
         # Two words, and only on a reply: the bot cannot read chat history, so
         # a message he points at is the only message it can name or remove.
         words = text_now.split()
-        # «مسح@» is the word he uses; the earlier two keep working.
-        DEL_WORDS = ("مسح@", "امسح", "احذف")
+        # He writes it with and without the @, so both spellings work on every
+        # form: «مسح» and «مسح@» alone mean everything the bot can still
+        # delete, with a number they mean that many. «امسح»/«احذف» stay as they
+        # were announced: one message unless a number or «all» follows.
+        DEL_WORDS = ("مسح@", "مسح", "امسح", "احذف")
+        ALL_BY_DEFAULT = ("مسح@", "مسح")
         ALL_WORDS = ("all", "الكل", "كل")
-        # «مسح@» alone is the whole command: everything the bot can still
-        # delete. The numbered and «all» forms stay, unadvertised.
-        all_flag = (text_now == "مسح@" or
+        all_flag = ((len(words) == 1 and words[0] in ALL_BY_DEFAULT) or
                     (len(words) == 2 and words[0] in DEL_WORDS
                      and words[1].strip().lower() in ALL_WORDS))
         num_flag = (len(words) == 2 and words[0] in DEL_WORDS
