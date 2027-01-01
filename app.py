@@ -5542,6 +5542,22 @@ def ask_sender_confirm(wa_id, s, sender):
     )
 
 
+def eta_lines(now=None):
+    """The expected-delivery line the customer gets: (Telegram, WhatsApp).
+
+    In manual mode the shop takes orders around the clock, but outside 9-23 the
+    work starts when it opens, which is what the site tells the customer too.
+    Inside the hours, and in auto mode, the line is the one it has always been.
+    """
+    now = now or now_cairo()
+    outside = (not state.get("auto_mode")) and (now.hour < OPEN_HOUR or now.hour >= CLOSE_HOUR)
+    if outside:
+        return ("⏱️ هنبدأ التنفيذ أول ما نفتح الساعة 9 صباحًا ⏰",
+                "⏱️ هنبدأ التنفيذ أول ما نفتح الساعة 9 صباحًا")
+    return ("⏱️ الوقت المقدر من 1 الي 10 دقائق كحد اقصي ⏰",
+            "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى")
+
+
 def finish_order(wa_id, s, sender, name=""):
     """The one way an order is created. Nothing reaches this without the number
     it was transferred from having been confirmed."""
@@ -5585,14 +5601,14 @@ def finish_order(wa_id, s, sender, name=""):
             "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍",
             [("cmd:menu", "🔄 معاملة اخري"), ("cmd:support", "🛟 للشكوى والدعم")],
         )
-        send_text(wa_id, "⏱️ الوقت المقدر من 1 الي 10 دقائق كحد اقصي ⏰")
+        send_text(wa_id, eta_lines()[0])
     else:
         send_buttons(
             wa_id,
             "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍\n"
             "🆔 رقم طلبك: " + str(order_id) + "\n"
             "💳 الدفع: لم يتم إرسال الأموال لسه — بانتظار تأكيد التحويل\n"
-            + "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى",
+            + eta_lines()[1],
         )
     history_line = customer_history_line(wa_id)
     # The card says which channel the order came from: after the merge a
@@ -6421,6 +6437,34 @@ def order_probe():
         return {"ok": False, "error": repr(e)[:160]}, 500
     return {"ok": True, "q": q, "text": text,
             "buttons": [b[0] for b in (buttons or [])]}
+
+
+@app.get("/eta-probe")
+def eta_probe():
+    """The expected-delivery lines this process would send at a given hour.
+
+    Guarded like the other probes. It calls the same eta_lines the order uses,
+    with the hour handed in, so the outside-hours wording can be read off the
+    running service without waiting for 2 AM or moving the shop's mode.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"eta-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    try:
+        hour = int(request.args.get("hour", "-1"))
+    except Exception:
+        hour = -1
+    out = {"ok": True, "auto_mode": bool(state.get("auto_mode")),
+           "open_hour": OPEN_HOUR, "close_hour": CLOSE_HOUR}
+    for label, h in (("now", now_cairo().hour), ("asked", hour)):
+        if h < 0 or h > 23:
+            continue
+        fake = now_cairo().replace(hour=h, minute=5, second=0, microsecond=0)
+        tg, wa = eta_lines(fake)
+        out[label] = {"hour": h, "telegram": tg, "whatsapp": wa}
+    return out
 
 
 @app.get("/msg-probe")
