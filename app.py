@@ -2033,6 +2033,30 @@ def is_site_order(data_):
     return head in ("d", "r") and code.upper().startswith("TH-")
 
 
+def _decide_card(c, order_id, line):
+    """Write the decision on the card and take every button off it.
+
+    A decided order that stays pressable is how the same order gets pressed
+    twice and answered with a conflict. The whole keyboard goes, not just the
+    button that was pressed, and the numbers keep their entities.
+    """
+    empty = types.InlineKeyboardMarkup()
+    cap = getattr(c.message, "caption", None)
+    try:
+        base = cap if cap is not None else (c.message.text or "")
+        body = (str(base) + "\n\n" + line)[:1024 if cap is not None else 4096]
+        ents = card_entities_for(body, order_id)
+        if cap is not None:
+            bot.edit_message_caption(body, c.message.chat.id, c.message.message_id,
+                                     reply_markup=empty, caption_entities=ents)
+        else:
+            bot.edit_message_text(body, c.message.chat.id, c.message.message_id,
+                                  reply_markup=empty, entities=ents)
+        note_card(order_id, "plain", "decided card", entities=ents, text=body)
+    except Exception as e:
+        rlog("decide card edit failed:", str(order_id), repr(e)[:120])
+
+
 def _finish_card(c, line):
     """Tell him the order is finished and take the buttons off that card.
 
@@ -2048,12 +2072,13 @@ def _finish_card(c, line):
         body = (str(base) + "\n\n⚠️ " + line)[:1024 if c.message.caption is not None else 4096]
         code = (c.data.split(":", 1)[1] if ":" in c.data else "").upper()
         ents = card_entities_for(body, code)
+        empty = types.InlineKeyboardMarkup()
         if c.message.caption is not None:
             bot.edit_message_caption(body, c.message.chat.id, c.message.message_id,
-                                     reply_markup=None, caption_entities=ents)
+                                     reply_markup=empty, caption_entities=ents)
         else:
             bot.edit_message_text(body, c.message.chat.id, c.message.message_id,
-                                  reply_markup=None, entities=ents)
+                                  reply_markup=empty, entities=ents)
         note_card(code, "plain", "finished card", entities=ents, text=body)
     except Exception as e:
         rlog("finish card edit failed:", repr(e)[:100])
@@ -2107,19 +2132,8 @@ def forward_site_press(c):
         bot.answer_callback_query(c.id, "مش عارف اوصل للموقع دلوقتي. جرب تاني.", show_alert=True)
         return
     label = "✅ تم الشحن" if action == "delivered" else "❌ الطلب مرفوض"
-    base = c.message.caption if c.message.caption is not None else (c.message.text or "")
     try:
-        stamped = base + "\n\n" + label
-        ents = card_entities_for(stamped, code)
-        if c.message.caption is not None:
-            bot.edit_message_caption(stamped, c.message.chat.id,
-                                     c.message.message_id, reply_markup=None,
-                                     caption_entities=ents)
-        else:
-            bot.edit_message_text(stamped, c.message.chat.id,
-                                  c.message.message_id, reply_markup=None,
-                                  entities=ents)
-        note_card(code, "plain", "decided card", entities=ents, text=stamped)
+        _decide_card(c, code, label)
     except Exception as e:
         print("card rewrite failed:", e)
     bot.answer_callback_query(c.id, "تم")
@@ -2410,7 +2424,8 @@ def all_cb(c):
                 except Exception as e:
                     print("queue repost failed", mask_text(e, 120))
             try:
-                bot.edit_message_reply_markup(ADMIN, c.message.message_id, reply_markup=None)
+                _decide_card(c, order_id,
+                             "✅ تم الشحن" if action == "ok" else "❌ الطلب مرفوض")
             except Exception as e:
                 print("wa callback edit failed", e)
         return
@@ -3432,10 +3447,17 @@ def note_card(order_id, mode, note="", entities=None, text=None):
         LAST_CARD["note"] = str(note or "")[:90]
         ents = entities or []
         body = str(text or "")
-        LAST_CARD["entities"] = [
-            {"type": getattr(e, "type", None),
-             "value": body[getattr(e, "offset", 0):getattr(e, "offset", 0) + getattr(e, "length", 0)]}
-            for e in ents]
+        units = body.encode("utf-16-le")
+        shown = []
+        for e in ents:
+            off = int(getattr(e, "offset", 0) or 0)
+            ln = int(getattr(e, "length", 0) or 0)
+            try:
+                val = units[off * 2:(off + ln) * 2].decode("utf-16-le")
+            except Exception:
+                val = ""
+            shown.append({"type": getattr(e, "type", None), "value": val})
+        LAST_CARD["entities"] = shown
     except Exception:
         pass
 
