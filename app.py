@@ -2638,16 +2638,38 @@ def txt_h(m):
     if uid == ADMIN:
         # Two words, and only on a reply: the bot cannot read chat history, so
         # a message he points at is the only message it can name or remove.
-        if m.reply_to_message is not None and text_now in ("امسح", "احذف", "/id"):
+        words = text_now.split()
+        bulk = (len(words) == 2 and words[0] in ("امسح", "احذف")
+                and digits(words[1]).strip().isdigit())
+        if m.reply_to_message is not None and (text_now in ("امسح", "احذف", "/id") or bulk):
             target = getattr(m.reply_to_message, "message_id", None)
             if text_now == "/id":
                 bot.send_message(ADMIN, "ايد الرسالة اللي رديت عليها: " + str(target))
                 return
-            try:
-                bot.delete_message(ADMIN, target)
+            count = 1
+            if bulk:
+                count = max(1, min(int(digits(words[1]).strip()), 20))
+            gone = 0
+            missed = 0
+            # Backwards from the message he pointed at: only messages this bot
+            # can delete go; his own and the customers' answer an error, and an
+            # error is counted, never claimed.
+            for mid in range(target, max(0, target - count), -1):
+                try:
+                    bot.delete_message(ADMIN, mid)
+                    gone += 1
+                except Exception as e:
+                    missed += 1
+                    rlog("bulk delete skipped", str(mid), mask_text(e, 100))
+            if count == 1 and gone:
                 bot.send_message(ADMIN, "اتمسحت ✅")
-            except Exception as e:
-                bot.send_message(ADMIN, "مقدرتش امسحها: " + mask_text(e, 120))
+            elif missed == 0 and gone:
+                bot.send_message(ADMIN, "اتمسحت " + str(gone) + " رسايل ✅")
+            elif gone:
+                bot.send_message(ADMIN, "مسحت " + str(gone) + " من " + str(count)
+                                 + " — الباقي مش بتاعي")
+            else:
+                bot.send_message(ADMIN, "مقدرتش امسح ولا رسالة — مش بتاعي أو أقدم من 48 ساعة")
             return
         if uid in data and data[uid].get("step") == "admin_reply":
             u2 = data[uid].get("reply_to")
