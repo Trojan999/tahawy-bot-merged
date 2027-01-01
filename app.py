@@ -1990,6 +1990,29 @@ def is_site_order(data_):
     return head in ("d", "r") and code.upper().startswith("TH-")
 
 
+def _finish_card(c, line):
+    """Tell him the order is finished and take the buttons off that card.
+
+    A card that can still be pressed is how a finished order got pressed twice
+    and read as a broken store.
+    """
+    try:
+        bot.answer_callback_query(c.id, line, show_alert=True)
+    except Exception as e:
+        rlog("finish card alert failed:", repr(e)[:100])
+    try:
+        base = c.message.caption if c.message.caption is not None else (c.message.text or "")
+        body = (str(base) + "\n\n⚠️ " + line)[:1024 if c.message.caption is not None else 4096]
+        if c.message.caption is not None:
+            bot.edit_message_caption(body, c.message.chat.id, c.message.message_id,
+                                     reply_markup=None)
+        else:
+            bot.edit_message_text(body, c.message.chat.id, c.message.message_id,
+                                  reply_markup=None)
+    except Exception as e:
+        rlog("finish card edit failed:", repr(e)[:100])
+
+
 def forward_site_press(c):
     code = c.data.split(":", 1)[1].upper()
     action = "delivered" if c.data.startswith("d:") else "cancelled"
@@ -2005,11 +2028,36 @@ def forward_site_press(c):
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             json.loads(r.read().decode())
+        rlog("site press", code, action, 200)
         # The decision is on the site now, so the alerts stop with it instead of
         # waiting for the next poll to notice.
         clear_site_nudge(code)
+    except urllib.error.HTTPError as e:
+        status = e.code
+        try:
+            body = json.loads(e.read().decode())
+        except Exception:
+            body = {}
+        rlog("site press refused", code, action, status,
+             str(body.get("error") or "")[:40], str(body.get("message") or "")[:60])
+        if status == 401:
+            bot.answer_callback_query(c.id, "مشكلة في صلاحية الربط بالموقع. كلم الدعم.",
+                                      show_alert=True)
+            return
+        if status == 404:
+            clear_site_nudge(code)
+            _finish_card(c, "الأوردر " + code + " مش موجود على الموقع.")
+            return
+        if status == 409:
+            clear_site_nudge(code)
+            _finish_card(c, "الأوردر " + code + " خلص خلاص: "
+                            + str(body.get("message") or ""))
+            return
+        bot.answer_callback_query(c.id, "الموقع رد بخطأ (" + str(status) + "). جرب تاني.",
+                                  show_alert=True)
+        return
     except Exception as e:
-        print("site press failed:", e)
+        rlog("site press failed:", code, action, repr(e)[:120])
         bot.answer_callback_query(c.id, "مش عارف اوصل للموقع دلوقتي. جرب تاني.", show_alert=True)
         return
     label = "✅ تم الشحن" if action == "delivered" else "❌ الطلب مرفوض"
@@ -2036,12 +2084,12 @@ def all_cb(c):
         oid = d[4:]
         bot.answer_callback_query(c.id)
         if oid.upper().startswith("TH"):
-            state, rec = site_order_record(oid.upper())
-            if state is True:
+            site_state, rec = site_order_record(oid.upper())
+            if site_state is True:
                 _send_card_html(cid, site_order_card_admin(oid.upper(), rec or {}), None,
                                 copy_number_buttons(None, (rec or {}).get("playerId"),
                                                     (rec or {}).get("walletNumber")))
-            elif state is False:
+            elif site_state is False:
                 bot.send_message(cid, "مفيش أوردر بالرقم " + oid + " على الموقع.")
             else:
                 bot.send_message(cid, "مش عارف اوصل للموقع دلوقتي. جرب تاني.")
@@ -6175,8 +6223,13 @@ def card_probe():
                               entities=sent_entities)
     except Exception as e:
         return {"ok": False, "error": repr(e)[:160]}, 500
+    try:
+        labels = [b.text for row in (markup.keyboard if markup else []) for b in row]
+    except Exception:
+        labels = []
     return {"ok": True, "kind": kind, "code": code,
             "mid": getattr(msg, "message_id", None), "text": prefix + body,
+            "buttons": labels,
             "entities_sent": json.dumps([
                 {"type": e.type, "offset": e.offset, "length": e.length}
                 for e in (sent_entities or [])])}
@@ -6221,6 +6274,94 @@ def nudge_test():
         rlog("nudge test: panel save failed", repr(e)[:120])
     return {"ok": True, "order": oid,
             "card": card_text_from_record(oid, orders.get(oid) or {})}
+
+
+@app.get("/press-probe")
+def press_probe():
+    """Drive a real button press through the same handler the bot uses.
+
+    Guarded like the other probes. It builds the callback the way Telegram
+    delivers one and runs all_cb, then reports what changed - the state, the
+    alert he would have seen, and the edits made to the card. Nothing is faked
+    except the envelope: it is the same function, the same state, the same
+    Telegram calls.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"press-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    data = (request.args.get("data") or "").strip()
+    if not data:
+        return {"ok": False, "error": "data"}, 400
+    mid = request.args.get("mid")
+    text = request.args.get("text") or "🧪 كارت تجربة — مش أوردر حقيقي"
+
+    class _Chat:
+        def __init__(self):
+            self.id = ADMIN
+
+    class _Msg:
+        def __init__(self):
+            self.message_id = int(mid) if mid else 0
+            self.chat = _Chat()
+            self.text = text
+            self.caption = None
+            self.reply_markup = None
+
+    class _User:
+        def __init__(self):
+            self.id = ADMIN
+            self.first_name = "press-probe"
+
+    class _Cb:
+        def __init__(self):
+            self.id = "probe-" + str(int(time.time()))
+            self.data = data
+            self.from_user = _User()
+            self.message = _Msg()
+
+    before = {"auto_mode": state.get("auto_mode"), "bot_enabled": state.get("bot_enabled"),
+              "maintenance_until": str(state.get("maintenance_until"))}
+    alerts = []
+    edits = []
+    real_answer = getattr(bot, "answer_callback_query", None)
+    real_edit_text = getattr(bot, "edit_message_text", None)
+    real_edit_cap = getattr(bot, "edit_message_caption", None)
+
+    def _answer(cid, text=None, show_alert=False, **kw):
+        alerts.append({"text": text, "alert": bool(show_alert)})
+        return True
+
+    def _edit_text(text, chat_id=None, message_id=None, reply_markup=None, **kw):
+        edits.append({"kind": "text", "tail": str(text)[-120:],
+                      "buttons": reply_markup is not None})
+        return None
+
+    def _edit_cap(text, chat_id=None, message_id=None, reply_markup=None, **kw):
+        edits.append({"kind": "caption", "tail": str(text)[-120:],
+                      "buttons": reply_markup is not None})
+        return None
+
+    err = ""
+    try:
+        bot.answer_callback_query = _answer
+        bot.edit_message_text = _edit_text
+        bot.edit_message_caption = _edit_cap
+        all_cb(_Cb())
+    except Exception as e:
+        err = repr(e)[:200]
+    finally:
+        if real_answer is not None:
+            bot.answer_callback_query = real_answer
+        if real_edit_text is not None:
+            bot.edit_message_text = real_edit_text
+        if real_edit_cap is not None:
+            bot.edit_message_caption = real_edit_cap
+    after = {"auto_mode": state.get("auto_mode"), "bot_enabled": state.get("bot_enabled"),
+             "maintenance_until": str(state.get("maintenance_until"))}
+    return {"ok": not err, "data": data, "before": before, "after": after,
+            "alerts": alerts, "edits": edits, "error": err}
 
 
 @app.get("/card-edit")
