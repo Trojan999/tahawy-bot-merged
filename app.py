@@ -1245,6 +1245,7 @@ PANEL_WRITES = {"edit": 0, "send": 0}
 # button row of its own, so this is only a heading - and the place the state
 # carrier rides, which is what a restart reads the panel back from.
 PANEL_HEADER = "🎛 لوحة التحكم"
+PANEL_FOOTER = "▫️"
 
 
 def send_admin_panel(text_prefix="لوحة تحكم البوت"):
@@ -1362,20 +1363,20 @@ def carrier_decode(blob):
 def carrier_decode_any(blob):
     """Decode the carrier even when Telegram trimmed the end of the message.
 
-    Zero-width characters at the end of a message are not always kept, and a
-    trimmed tail used to read as "the carrier is gone", which sent a whole new
-    panel and left the pinned one stale. The carrier is written twice, so when
-    the whole blob will not decode, the first complete copy still does.
+    Telegram drops invisible characters at the ends of a message body, so a
+    carrier that sits at the very end comes back short or missing. The carrier
+    now rides in the middle of the panel, between two visible lines, and the
+    decode walks back from the end until a whole copy lines up.
     """
     payload = carrier_decode(blob)
     if payload is not None:
         return payload
     vals = [ch for ch in (blob or "") if ch in CARRIER_CHARS]
-    if len(vals) < 6:
+    if len(vals) < 3:
         return None
-    half = len(vals) // 2
-    for cut in range(half + 4, max(0, half - 5), -1):
-        if cut % 3:
+    for drop in range(1, 10):
+        cut = len(vals) - drop
+        if cut <= 0 or cut % 3:
             continue
         payload = carrier_decode("".join(vals[:cut]))
         if payload is not None:
@@ -1401,8 +1402,12 @@ def _compose_panel(text_prefix, level):
     # it here as well would show it twice. What rides in the text is the header
     # a partner reads and the state carrier nothing can see.
     carried = carrier_encode(pack_state(state_payload(level)))
-    # Twice: a trimmed tail still leaves one whole copy to read back.
-    return html.escape(PANEL_HEADER, quote=False) + carried + carried
+    # The carrier sits between two visible lines: Telegram trims invisible
+    # characters off the ends of a message, which is why a trailing carrier came
+    # back empty and every press sent a whole new panel. The second copy at the
+    # end is only a fallback for clients that keep it.
+    return (html.escape(PANEL_HEADER, quote=False) + "\n" + carried + "\n"
+            + PANEL_FOOTER + "\n" + carried)
 
 
 def _panel_edit_in_place(text_prefix="لوحة تحكم البوت", visible_state=False):
@@ -1428,7 +1433,8 @@ def _panel_edit_in_place(text_prefix="لوحة تحكم البوت", visible_sta
             break
     if text is None:
         carried = carrier_encode(pack_state(min_state_payload()))
-        text = html.escape(PANEL_HEADER, quote=False) + carried + carried
+        text = (html.escape(PANEL_HEADER, quote=False) + "\n" + carried + "\n"
+                + PANEL_FOOTER + "\n" + carried)
     with PANEL_LOCK:
         try:
             # No parse_mode on the edit: Telegram keeps the invisible carrier
