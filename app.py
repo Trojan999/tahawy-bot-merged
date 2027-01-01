@@ -1431,8 +1431,11 @@ def _panel_edit_in_place(text_prefix="لوحة تحكم البوت", visible_sta
         text = html.escape(PANEL_HEADER, quote=False) + carried + carried
     with PANEL_LOCK:
         try:
+            # No parse_mode on the edit: Telegram keeps the invisible carrier
+            # when it is not parsing markup, and the header carries no markup of
+            # its own (it is a single escaped line).
             msg = _call_with_timeout(editor, text=text, chat_id=ADMIN, message_id=int(mid),
-                                     reply_markup=admin_panel_markup(), parse_mode="HTML")
+                                     reply_markup=admin_panel_markup())
         except Exception as e:
             if "not modified" in str(e).lower():
                 # The panel already says exactly this. Telegram refusing an
