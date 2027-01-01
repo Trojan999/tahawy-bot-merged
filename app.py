@@ -2046,12 +2046,15 @@ def _finish_card(c, line):
     try:
         base = c.message.caption if c.message.caption is not None else (c.message.text or "")
         body = (str(base) + "\n\n⚠️ " + line)[:1024 if c.message.caption is not None else 4096]
+        code = (c.data.split(":", 1)[1] if ":" in c.data else "").upper()
+        ents = card_entities_for(body, code)
         if c.message.caption is not None:
             bot.edit_message_caption(body, c.message.chat.id, c.message.message_id,
-                                     reply_markup=None)
+                                     reply_markup=None, caption_entities=ents)
         else:
             bot.edit_message_text(body, c.message.chat.id, c.message.message_id,
-                                  reply_markup=None)
+                                  reply_markup=None, entities=ents)
+        note_card(code, "plain", "finished card", entities=ents, text=body)
     except Exception as e:
         rlog("finish card edit failed:", repr(e)[:100])
 
@@ -2106,12 +2109,17 @@ def forward_site_press(c):
     label = "✅ تم الشحن" if action == "delivered" else "❌ الطلب مرفوض"
     base = c.message.caption if c.message.caption is not None else (c.message.text or "")
     try:
+        stamped = base + "\n\n" + label
+        ents = card_entities_for(stamped, code)
         if c.message.caption is not None:
-            bot.edit_message_caption(base + "\n\n" + label, c.message.chat.id,
-                                     c.message.message_id, reply_markup=None)
+            bot.edit_message_caption(stamped, c.message.chat.id,
+                                     c.message.message_id, reply_markup=None,
+                                     caption_entities=ents)
         else:
-            bot.edit_message_text(base + "\n\n" + label, c.message.chat.id,
-                                  c.message.message_id, reply_markup=None)
+            bot.edit_message_text(stamped, c.message.chat.id,
+                                  c.message.message_id, reply_markup=None,
+                                  entities=ents)
+        note_card(code, "plain", "decided card", entities=ents, text=stamped)
     except Exception as e:
         print("card rewrite failed:", e)
     bot.answer_callback_query(c.id, "تم")
@@ -2155,8 +2163,11 @@ def all_cb(c):
             after.add(btn("✅ تم الشحن", "d:" + code), btn("❌ رفض", "r:" + code))
             after = copy_number_buttons(after, None, None)
             if base:
-                bot.edit_message_text((base + "\n\n" + stamp)[:4096], cid, c.message.message_id,
-                                      reply_markup=after)
+                stamped = (base + "\n\n" + stamp)[:4096]
+                ents = card_entities_for(stamped, code)
+                bot.edit_message_text(stamped, cid, c.message.message_id,
+                                      reply_markup=after, entities=ents)
+                note_card(code, "plain", "take stamp", entities=ents, text=stamped)
             else:
                 bot.send_message(cid, stamp)
         except Exception as e:
@@ -2277,11 +2288,20 @@ def all_cb(c):
                 try:
                     after_markup = order_card_markup(order_id, taken=True)
                     if getattr(c.message, "caption", None) is not None:
-                        bot.edit_message_caption((base + "\n\n" + stamp)[:1024], ADMIN, mid,
-                                                 reply_markup=after_markup)
+                        stamped = (base + "\n\n" + stamp)[:1024]
+                        ents = card_entities_for(stamped, order_id)
+                        bot.edit_message_caption(stamped, ADMIN, mid,
+                                                 reply_markup=after_markup,
+                                                 caption_entities=ents)
+                        note_card(order_id, "plain", "take stamp", entities=ents,
+                                  text=stamped)
                     else:
-                        bot.edit_message_text((base + "\n\n" + stamp)[:4096], ADMIN, mid,
-                                              reply_markup=after_markup)
+                        stamped = (base + "\n\n" + stamp)[:4096]
+                        ents = card_entities_for(stamped, order_id)
+                        bot.edit_message_text(stamped, ADMIN, mid,
+                                              reply_markup=after_markup, entities=ents)
+                        note_card(order_id, "plain", "take stamp", entities=ents,
+                                  text=stamped)
                     marked = True
                 except Exception as e:
                     print("take stamp failed", mask_text(e, 120))
@@ -3404,14 +3424,91 @@ def nudge_card_text(code, minutes, card_body, last=False):
 LAST_CARD = {"order": None, "mode": None, "at": None, "note": ""}
 
 
-def note_card(order_id, mode, note=""):
+def note_card(order_id, mode, note="", entities=None, text=None):
     try:
         LAST_CARD["order"] = str(order_id or "") or None
         LAST_CARD["mode"] = mode
         LAST_CARD["at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         LAST_CARD["note"] = str(note or "")[:90]
+        ents = entities or []
+        body = str(text or "")
+        LAST_CARD["entities"] = [
+            {"type": getattr(e, "type", None),
+             "value": body[getattr(e, "offset", 0):getattr(e, "offset", 0) + getattr(e, "length", 0)]}
+            for e in ents]
     except Exception:
         pass
+
+
+def _entity(kind, offset, length):
+    ent_cls = getattr(types, "MessageEntity", None)
+    if ent_cls is not None:
+        return ent_cls(type=kind, offset=offset, length=length)
+
+    class _Ent:
+        def __init__(self, **kw):
+            self.type = kw.get("type")
+            self.offset = kw.get("offset")
+            self.length = kw.get("length")
+    return _Ent(type=kind, offset=offset, length=length)
+
+
+def card_entities(text, code=None, player_id=None, wallet=None, sender=None):
+    """Every number on the card as an explicit entity, at its real offset.
+
+    Passing any entities array turns off Telegram's own detection, so a card
+    that names only the player id goes out with the wallet and sender numbers
+    white. Everything the shop taps is marked here instead: the order code as a
+    hashtag (including the #, so the whole code is blue) and a phone_number over
+    the player id, the store wallet and the sender. Offsets are counted in
+    UTF-16 code units, which is what Telegram uses.
+    """
+    text = str(text or "")
+    ents = []
+    cursor = 0
+
+    def add(kind, value):
+        nonlocal cursor
+        v = str(value or "").strip()
+        if not v:
+            return
+        idx = text.find(v, cursor)
+        if idx < 0:
+            idx = text.find(v)
+        if idx < 0:
+            return
+        off = len(text[:idx].encode("utf-16-le")) // 2
+        ln = len(v.encode("utf-16-le")) // 2
+        ents.append(_entity(kind, off, ln))
+        cursor = idx + len(v)
+
+    if code:
+        add("hashtag", "#" + str(code).strip())
+    add("phone_number", player_id)
+    add("phone_number", wallet)
+    add("phone_number", sender)
+    return ents or None
+
+
+def card_entities_for(text, code):
+    """The entities for a card about this order, looked up from its record."""
+    code = str(code or "").strip()
+    pid = wallet = sender = None
+    if code.upper().startswith("TH"):
+        state, rec = site_order_record(code.upper())
+        if state is True and rec:
+            pid = rec.get("playerId")
+            wallet = rec.get("paymentAddress")
+            sender = rec.get("walletNumber")
+    if pid is None and wallet is None:
+        with orders_lock:
+            rec = dict(orders.get(code) or {})
+        if rec:
+            pid = rec.get("pubg")
+            wallet = WA_WALLET
+            key = str(rec.get("key") or "")
+            sender = (tg_chat_id(key) or key) if is_tg(key) else local_phone(key)
+    return card_entities(text, code, pid, wallet, sender)
 
 
 def player_entity(text, player_id):
@@ -3459,7 +3556,7 @@ def _send_card_html(chat, text, reply_to, markup, order_id=None, entities=None):
         kw["allow_sending_without_reply"] = True
     try:
         msg = bot.send_message(chat, text, **kw)
-        note_card(order_id, "plain")
+        note_card(order_id, "plain", entities=entities, text=text)
         return msg
     except Exception as e:
         err = repr(e)[:140]
@@ -3522,7 +3619,7 @@ def send_queue_nudge(order_id, rec, minutes):
         try:
             res = _send_card_html(ADMIN, text, mid, order_card_markup(order_id),
                                   order_id=order_id,
-                                  entities=player_entity(text, rec.get("pubg")))
+                                  entities=card_entities_for(text, order_id))
             sent = True
             # Telegram answers with reply_to_message only when the quote was
             # really attached; without it the message went out plain.
@@ -3538,7 +3635,7 @@ def send_queue_nudge(order_id, rec, minutes):
         try:
             res = _send_card_html(ADMIN, text, None, order_card_markup(order_id),
                                   order_id=order_id,
-                                  entities=player_entity(text, rec.get("pubg")))
+                                  entities=card_entities_for(text, order_id))
             note_nudge(order_id, "plain", None)
             ensure_order_buttons(res, order_card_markup(order_id), order_id)
         except Exception as e:
@@ -3721,7 +3818,7 @@ def send_site_nudge(code, rec, minutes):
     markup = copy_number_buttons(markup, rec.get("playerId"), rec.get("walletNumber"))
     try:
         msg = _send_card_html(ADMIN, text, reply_to, markup, order_id=code,
-                              entities=player_entity(text, rec.get("playerId")))
+                              entities=card_entities_for(text, code))
     except Exception as e:
         note_nudge(code, "site send failed", None, repr(e))
         return False
@@ -4800,7 +4897,7 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
         sent = None
         if photo:
             sent = _send_admin_photo(text, photo, photo_type, markup, order_id,
-                                     entities=player_entity(text, rec_now.get("pubg")))
+                                     entities=card_entities_for(text, order_id))
         if sent is None:
             body = text
             if photo:
@@ -4810,7 +4907,7 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
             # Same rule as every other card: if the HTML is refused, rebuild the
             # card from the record and send it again - never settle for plain.
             sent = _send_card_html(ADMIN, body, None, markup, order_id=order_id,
-                                   entities=player_entity(body, rec_now.get("pubg")))
+                                   entities=card_entities_for(body, order_id))
         ensure_order_buttons(sent, markup, order_id)
         # Record the message so the admin chat's own cleanup can delete the
         # oldest orders later - WhatsApp orders used to be invisible to it.
@@ -6260,7 +6357,8 @@ def card_probe():
                 "caption_code_entities": kinds.count("code"),
                 "caption_has_literal_tags": ("<code>" in cap or "</code>" in cap),
                 "sent_caption": prefix + body}
-    sent_entities = player_entity(prefix + body, rec.get("playerId"))
+    sent_entities = card_entities(prefix + body, code, rec.get("playerId"),
+                                  rec.get("paymentAddress"), rec.get("walletNumber"))
     try:
         msg = _send_card_html(ADMIN, prefix + body, None, markup, order_id=code,
                               entities=sent_entities)
