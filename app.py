@@ -5334,7 +5334,7 @@ def send_payment_prompt(wa_id, s):
         send_text(wa_id, "\n".join(lines) + "\n")
     send_text(
         wa_id,
-        f"💸 حوّل {PRICE[s['pkg']]} جنيه على محفظة فودافون كاش:\n{WA_WALLET}\n\n"
+        f"💸 حوّل {PRICE[s['pkg']]} جنيه على محفظة كاش:\n{WA_WALLET}\n\n"
         "ابعت اسكرين التحويل هنا 👇",
     )
 
@@ -6414,6 +6414,31 @@ def order_probe():
         return {"ok": False, "error": repr(e)[:160]}, 500
     return {"ok": True, "q": q, "text": text,
             "buttons": [b[0] for b in (buttons or [])]}
+
+
+@app.get("/del-msg")
+def del_msg():
+    """Remove one message from the admin chat by its id, and say whether it went.
+
+    Guarded like the other probes: only a message the shop pointed at is ever
+    touched, and nothing else in the chat is read or changed.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"del-msg", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    try:
+        mid = int(request.args.get("mid") or 0)
+    except Exception:
+        mid = 0
+    if not mid:
+        return {"ok": False, "error": "mid"}, 400
+    try:
+        bot.delete_message(ADMIN, mid)
+        return {"ok": True, "mid": mid, "deleted": True}
+    except Exception as e:
+        return {"ok": False, "mid": mid, "error": repr(e)[:160]}, 500
 
 
 @app.get("/cards-probe")
