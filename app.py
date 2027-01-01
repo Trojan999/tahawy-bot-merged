@@ -2987,6 +2987,37 @@ PACK_IMAGES = {
     "PRIME": "pack-prime.jpg",        # Prime
     "PRIME_PLUS": "pack-prime-plus.jpg",  # Prime Plus
 }
+# One small row of pictures per section: the packs of that section side by side.
+# A Telegram button cannot hold an image, so the section's message carries it.
+CATEGORY_ROWS = {
+    "rp": "pack-row-rp.jpg",      # Royale Pass A22, LV1-100, Plus
+    "prem": "pack-row-prime.jpg",  # Prime, Prime Plus
+}
+_row_bytes = {}
+_row_lock = threading.Lock()
+
+
+def pack_row_bytes(cat):
+    """The picture row for a section, read once and kept, or None."""
+    name = CATEGORY_ROWS.get(str(cat or ""))
+    if not name:
+        return None
+    with _row_lock:
+        got = _row_bytes.get(name)
+    if got is not None:
+        return got or None
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+        with open(path, "rb") as f:
+            got = f.read()
+    except Exception as e:
+        rlog("section row unreadable", name, repr(e)[:100])
+        got = b""
+    with _row_lock:
+        _row_bytes[name] = got
+    return got or None
+
+
 _pack_bytes = {}
 _pack_lock = threading.Lock()
 
@@ -5008,6 +5039,17 @@ def send_category(wa_id, cat):
                 + " - " + str(PRICE[pkg]) + "ج",
                 callback_data="pkg:" + str(pkg)))
         m.row(types.InlineKeyboardButton(BACK_LABEL, callback_data="cat:main"))
+        row = pack_row_bytes(cat)
+        if row is not None:
+            # One message: the section's packs as a row of pictures, the pack
+            # buttons on it, and nothing else in the caption.
+            if probe_capture("section row", "اختر الباقة: " + str(cat)):
+                return None
+            try:
+                return bot.send_photo(cid, row, caption="اختر الباقة:",
+                                      reply_markup=m)
+            except Exception as e:
+                print("tg section row failed", mask_text(e, 120))
         return bot.send_message(
             cid,
             CATEGORY_TITLE.get(cat, "") + "\n\nاختر الباقة:",
@@ -6494,6 +6536,31 @@ def order_probe():
         return {"ok": False, "error": repr(e)[:160]}, 500
     return {"ok": True, "q": q, "text": text,
             "buttons": [b[0] for b in (buttons or [])]}
+
+
+@app.get("/section-probe")
+def section_probe():
+    """Send one section message, for real, into the admin chat.
+
+    Guarded like the other probes. It is the same `send_category` a customer's
+    tap runs, so what lands in the chat is exactly what a customer receives.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"section-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    cat = (request.args.get("cat") or "rp").strip()
+    key = TG_PREFIX + str(ADMIN)
+    try:
+        msg = send_category(key, cat)
+    except Exception as e:
+        return {"ok": False, "error": repr(e)[:160]}, 500
+    return {"ok": msg is not None, "cat": cat,
+            "mid": getattr(msg, "message_id", None),
+            "has_photo": bool(getattr(msg, "photo", None)),
+            "caption": getattr(msg, "caption", None),
+            "buttons": [b.text for r in (getattr(getattr(msg, "reply_markup", None), "keyboard", None) or []) for b in r]}
 
 
 @app.get("/cust-probe")
