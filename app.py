@@ -1720,13 +1720,21 @@ def htel(value):
     """A number as a link the client draws blue everywhere.
 
     A text_link is a link in every Telegram client, whatever that client would
-    have detected by itself, so the numbers the shop taps are links here.
+    have detected by itself, so the numbers the shop taps are links here - with
+    an https:// target, because Telegram renders those and drops tel: ones.
     """
     text = str(value if value not in (None, "") else "-")
-    digits = re.sub(r"[^0-9+]", "", text)
+    digits = re.sub(r"[^0-9]", "", text)
     if not digits:
         return hcode(text)
-    return '<a href="tel:' + html.escape(digits, quote=True) + '">' + hcode(text) + "</a>"
+    # Telegram drops a tel: anchor and leaves the bare digits white, so every
+    # anchor here is an https URL: an Egyptian mobile opens that number in
+    # WhatsApp, anything else opens the shop's own bot.
+    if len(digits) == 11 and digits.startswith("01"):
+        href = "https://wa.me/20" + digits[1:]
+    else:
+        href = SHOP_LINK
+    return '<a href="' + html.escape(href, quote=True) + '">' + hcode(text) + "</a>"
 
 
 def hlink_code(code):
