@@ -2552,7 +2552,8 @@ def all_cb(c):
         return
     if d == "pay_cash":
         data[uid]["method"] = "cash"
-        bot.send_message(cid, "💳 محفظة كاش 💳\n🎮 30UC ب 40 جنيه\n🎮 60UC ب 55 جنيه\n🔥 325UC ب 280 جنيه\n💎 660UC ب 570 جنيه\n👑 1800UC ب 1425 جنيه\n")
+        # No price-list card here either: the shop does not want the customer
+        # to receive it, on either flow.
         m2 = types.InlineKeyboardMarkup()
         m2.add(btn("🏠 الرجوع للقائمة الرئيسية", "main"))
         try:
@@ -2635,6 +2636,19 @@ def txt_h(m):
     if TG_ENGINE and uid != ADMIN:
         return tg_engine_update(m.chat.id, "text", m.text or "", m.from_user.first_name or "")
     if uid == ADMIN:
+        # Two words, and only on a reply: the bot cannot read chat history, so
+        # a message he points at is the only message it can name or remove.
+        if m.reply_to_message is not None and text_now in ("امسح", "احذف", "/id"):
+            target = getattr(m.reply_to_message, "message_id", None)
+            if text_now == "/id":
+                bot.send_message(ADMIN, "ايد الرسالة اللي رديت عليها: " + str(target))
+                return
+            try:
+                bot.delete_message(ADMIN, target)
+                bot.send_message(ADMIN, "اتمسحت ✅")
+            except Exception as e:
+                bot.send_message(ADMIN, "مقدرتش امسحها: " + mask_text(e, 120))
+            return
         if uid in data and data[uid].get("step") == "admin_reply":
             u2 = data[uid].get("reply_to")
             bot.send_message(u2, "💬 رد الدعم: " + m.text)
@@ -5323,15 +5337,8 @@ def send_payment_prompt(wa_id, s):
         if send_photo_url(wa_id, BINANCE_PHOTO_URL, steps) is None:
             send_text(wa_id, steps)
         return
-    if is_tg(wa_id) and s.get("pkg") in dict(WA_CASH):
-        # Telegram has always shown the UC cash price list before the
-        # instruction; the id question already went out at the package tap, so
-        # it is not repeated here. A pass or premium order has no list to show,
-        # and the amount it pays is named in the instruction itself.
-        lines = ["💳 محفظة كاش 💳"]
-        for pkg, price in CASH.items():
-            lines.append(TG_PKG_EMOJI.get(pkg, "🎮") + " " + pkg + " ب " + str(price) + " جنيه")
-        send_text(wa_id, "\n".join(lines) + "\n")
+    # The price-list card that used to go out before this line is gone at the
+    # shop's request: the customer reads the amount in the instruction itself.
     send_text(
         wa_id,
         f"💸 حوّل {PRICE[s['pkg']]} جنيه على محفظة كاش:\n{WA_WALLET}\n\n"
@@ -6414,6 +6421,32 @@ def order_probe():
         return {"ok": False, "error": repr(e)[:160]}, 500
     return {"ok": True, "q": q, "text": text,
             "buttons": [b[0] for b in (buttons or [])]}
+
+
+@app.get("/msg-probe")
+def msg_probe():
+    """Does this message id exist in the admin chat, and is it still there?
+
+    Guarded like the other probes. It only calls editMessageReplyMarkup with an
+    empty keyboard, so a message that carries no buttons is left exactly as it
+    was, and a message that does carry them is never touched by this probe.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"msg-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    try:
+        mid = int(request.args.get("mid") or 0)
+    except Exception:
+        mid = 0
+    if not mid:
+        return {"ok": False, "error": "mid"}, 400
+    try:
+        bot.edit_message_reply_markup(chat_id=ADMIN, message_id=mid, reply_markup=None)
+        return {"ok": True, "mid": mid, "exists": True}
+    except Exception as e:
+        return {"ok": True, "mid": mid, "exists": False, "error": repr(e)[:140]}
 
 
 @app.get("/del-msg")
