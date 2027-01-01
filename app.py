@@ -232,6 +232,23 @@ def load_bot_state():
 STATE_PREFIX = "state:"
 
 
+# A guarded probe can run the real flow inside this process with the Telegram
+# sends captured instead of delivered: what the customer would have seen and
+# what the card would have said, without a message leaving the bot.
+PROBE = threading.local()
+
+
+def probe_capture(kind, body):
+    if not getattr(PROBE, "on", False):
+        return False
+    try:
+        PROBE.out.append((kind, body))
+    except Exception:
+        pass
+    return True
+
+
+
 WA_SESSION_FIELDS = ("step", "name", "pkg", "pubg", "pubg_pending", "id_confirmed",
                      "amount", "amount_ok", "sender", "sender_pending", "proof_type",
                      "proof_media_id", "order_id", "ocr_amount", "ocr_package", "ts")
@@ -425,6 +442,9 @@ def _pack_orders():
                     # The card's message id, so a nudge can still be a reply to
                     # the order after a restart instead of a loose message.
                     "m": int(card_msg_of(k) or 0),
+                    # The wallet number the customer paid from: the card and
+                    # every reminder read it, so a restart must not lose it.
+                    "wn": str(rec.get("walletNumber") or "")[:20],
                 }
             return out
     except Exception as e:
@@ -456,6 +476,7 @@ def _unpack_orders(packed):
                         "paid_at": int(val.get("pa") or 0),
                         "late": int(val.get("lt") or 0),
                         "proof_file": str(val.get("pf") or ""),
+                        "walletNumber": str(val.get("wn") or ""),
                     }
                 else:
                     orders[oid] = {"status": val}
@@ -463,7 +484,7 @@ def _unpack_orders(packed):
         print("orders restore failed", repr(e)[:120], flush=True)
 
 
-def record_order(order_id, pkg="", pubg="", wa_id="", amount=None):
+def record_order(order_id, pkg="", pubg="", wa_id="", amount=None, sender=""):
     """Open an order and keep what the shop needs to answer questions later."""
     try:
         note_activity()
@@ -482,6 +503,12 @@ def record_order(order_id, pkg="", pubg="", wa_id="", amount=None):
         # moment the transfer was confirmed, and the late clock starts here.
         rec["key"] = str(wa_id or "")[:24]
         rec["paid_at"] = int(time.time())
+        # The number the money came from, on the record: the card, the reminder
+        # and every rebuild read it from here, so it must outlive the session.
+        wallet = valid_wallet_number(sender)
+        if wallet:
+            rec["walletNumber"] = wallet
+            rec["sender"] = wallet
     save_orders_file()
     # The panel is the copy that survives a restart onto a fresh container: the
     # disk file goes with the container, the pinned message does not.
@@ -1841,6 +1868,10 @@ def site_order_card_admin(code, rec):
         lines.append("🏦 محفظة المتجر: " + htel(rec.get("paymentAddress")))
     if rec.get("walletNumber"):
         lines.append("📱 المحوّل من: " + htel(rec.get("walletNumber")))
+    if rec.get("telegramId"):
+        # The account he ordered from, on a line of its own: it is not the
+        # number the money came from, and the two must never be confused.
+        lines.append("💬 حساب التيليجرام: " + hcode(rec.get("telegramId")))
     if rec.get("createdAt"):
         lines.append("🕒 وقت الطلب: " + hcode(site_time_ar(rec.get("createdAt"))))
     if rec.get("proof"):
@@ -1879,7 +1910,11 @@ def bot_record_as_site(oid, rec):
         "playerName": str(rec.get("pname") or "").strip(),
         "paymentLabel": "تيليجرام" if is_tg(key) else "واتساب",
         "paymentAddress": WA_WALLET,
-        "walletNumber": (tg_chat_id(key) or key) if is_tg(key) else (local_phone(key) or ""),
+        # The number the customer transferred from - never the Telegram account
+        # id: that one is not a wallet and matching it is impossible. Empty
+        # means the card says nothing rather than something untrue.
+        "walletNumber": valid_wallet_number(rec.get("walletNumber")),
+        "telegramId": (str(tg_chat_id(key) or "") if is_tg(key) else ""),
         "createdAt": created,
         "proof": bool(rec.get("proof_file")),
     }
@@ -4389,6 +4424,16 @@ def digits(text):
     return (text or "").translate(ARABIC_DIGITS)
 
 
+def valid_wallet_number(value):
+    """The number the customer transferred from, or "" if it cannot be one.
+
+    Digits only, the same rule the sender step applies: a number that could not
+    be a wallet is never stored, and an order is never opened without one.
+    """
+    d = re.sub(r"\D", "", digits(str(value or "")))
+    return d if 9 <= len(d) <= 15 else ""
+
+
 def norm_msisdn(value):
     """Digits only, in international form, so 01204030139, 1204030139,
     +20 120 403 0139 and 00201204030139 all compare equal."""
@@ -4605,6 +4650,8 @@ def send_refund_proof(wa_id, file_id, line):
 
 
 def send_text(wa_id, body):
+    if probe_capture("text", body):
+        return None
     if is_tg(wa_id):
         cid = tg_chat_id(wa_id)
         if cid is None:
@@ -4628,6 +4675,8 @@ def send_text(wa_id, body):
 
 def send_buttons(wa_id, body, buttons=None):
     """Message with quick-reply buttons (max 3). Falls back to plain text."""
+    if probe_capture("buttons", body):
+        return None
     if is_tg(wa_id):
         cid = tg_chat_id(wa_id)
         if cid is None:
@@ -4940,6 +4989,8 @@ def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id
                 text = card_text_from_record(str(order_id), rec_now)
         except Exception as e:
             rlog("card rebuild for the live card failed:", str(order_id), repr(e)[:120])
+    if probe_capture("card", text):
+        return None
     try:
         # The same keyboard every other order message carries, built from the
         # order number: a card must never go out without the buttons he acts on.
@@ -5361,7 +5412,12 @@ def get_session(wa_id, name=""):
 def ask_sender_confirm(wa_id, s, sender):
     """Show the number back and wait for a tap: one wrong digit here makes the
     order impossible to match against the wallet."""
-    sender = str(sender or "").replace(" ", "")
+    sender = valid_wallet_number(sender)
+    if not sender:
+        s["step"] = "sender"
+        s["sender_pending"] = None
+        send_text(wa_id, "اكتب رقم الموبايل اللي حوّلت منه (أرقام بس) 📱")
+        return
     s["sender_pending"] = sender
     s["step"] = "confirm_sender"
     send_buttons(
@@ -5389,6 +5445,19 @@ def finish_order(wa_id, s, sender, name=""):
         new_session(wa_id, name)
         send_buttons(wa_id, "لازم نختار الباقة من الأول 🙏")
         send_packages(wa_id)
+        return
+    sender = valid_wallet_number(sender)
+    if not sender:
+        # No order without the number the money came from. The card is checked
+        # against the wallet by this number, so an order that skips the
+        # question is an order the shop cannot settle - the customer goes back
+        # to the question and nothing is created.
+        rlog("finish_order without a wallet number", mask(wa_id), str(s.get("step")))
+        s["step"] = "sender"
+        s["sender_pending"] = None
+        s["sender"] = ""
+        send_text(wa_id, "لازم رقم الموبايل اللي حوّلت منه الأول 📱\n"
+                         "اكتبه هنا (أرقام بس) 👇")
         return
     s["sender"] = sender
     s["step"] = "done"
@@ -5471,7 +5540,7 @@ def finish_order(wa_id, s, sender, name=""):
     with wa_orders_lock:
         wa_orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
     paid = s.get("amount") if s.get("amount") is not None else PRICE[s["pkg"]]
-    record_order(order_id, s["pkg"], s["pubg"], wa_id, paid)
+    record_order(order_id, s["pkg"], s["pubg"], wa_id, paid, sender=sender)
     # The name the customer is known by, kept on the record: the card rebuilt
     # for a reminder has to say who the order is for, not just an id.
     try:
@@ -6231,6 +6300,81 @@ def order_probe():
         return {"ok": False, "error": repr(e)[:160]}, 500
     return {"ok": True, "q": q, "text": text,
             "buttons": [b[0] for b in (buttons or [])]}
+
+
+@app.get("/flow-probe")
+def flow_probe():
+    """Walk the real Telegram order flow inside this process, sends captured.
+
+    Guarded like the other probes. It answers one question on the live service:
+    can an order be opened without the number the money came from? It drives
+    the same handlers, the same finish_order and the same card builder a real
+    customer drives; only the Telegram calls are captured instead of delivered,
+    and the order it creates is removed before the answer goes out.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"flow-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    uid = "tg:" + str(999000000 + int(time.time()) % 1000)
+    out = []
+    PROBE.out = out
+    PROBE.on = True
+    created = None
+    rec = {}
+    blocked = None
+    prompt_step = None
+    try:
+        new_session(uid, "probe")
+        sess = get_session(uid, "probe")
+        sess.update({"pkg": "60UC", "pubg": "51433656281", "id_confirmed": True,
+                     "method": "cash", "step": "confirm_sender"})
+        sess.pop("sender_pending", None)
+        # 1. the skip he found: confirm the number with nothing to confirm.
+        before = set(orders)
+        handle_text(uid, "صح", "probe")
+        blocked = set(orders) == before
+        # 2. the real way: the number, then the tap.
+        sess["step"] = "sender"
+        handle_text(uid, "01012345678", "probe")
+        prompt_step = sess.get("step")
+        handle_text(uid, "sndok", "probe")
+        new_orders = [k for k in orders if k not in before]
+        if new_orders:
+            created = new_orders[0]
+            with orders_lock:
+                rec = dict(orders.get(created) or {})
+    except Exception as e:
+        return {"ok": False, "error": repr(e)[:200], "transcript": out}, 500
+    finally:
+        PROBE.on = False
+        if created:
+            try:
+                with orders_lock:
+                    orders.pop(created, None)
+                clear_pending_order(created)
+                save_orders_file()
+                save_state_now()
+            except Exception as e:
+                rlog("flow probe cleanup failed", repr(e)[:120])
+        try:
+            wa_state.pop(uid, None)
+        except Exception:
+            pass
+    card = ""
+    if created:
+        try:
+            card = bot_order_card(created, rec)
+        except Exception as e:
+            card = "card build failed: " + repr(e)[:120]
+    return {"ok": True,
+            "blocked_without_number": blocked,
+            "step_after_the_number": prompt_step,
+            "order": created,
+            "record": {k: rec.get(k) for k in ("walletNumber", "sender", "pkg", "pubg", "key")},
+            "card": card,
+            "transcript": out}
 
 
 @app.get("/nudge-probe")
