@@ -988,7 +988,7 @@ def load_state_from_panel():
     if not pinned:
         rlog("state recovery: admin chat has no pinned message")
         return "no_pin"
-    payload = carrier_decode(text)
+    payload = carrier_decode_any(text)
     if payload is not None:
         try:
             ok = apply_state_payload(payload)
@@ -1359,6 +1359,30 @@ def carrier_decode(blob):
     return payload if isinstance(payload, dict) else None
 
 
+def carrier_decode_any(blob):
+    """Decode the carrier even when Telegram trimmed the end of the message.
+
+    Zero-width characters at the end of a message are not always kept, and a
+    trimmed tail used to read as "the carrier is gone", which sent a whole new
+    panel and left the pinned one stale. The carrier is written twice, so when
+    the whole blob will not decode, the first complete copy still does.
+    """
+    payload = carrier_decode(blob)
+    if payload is not None:
+        return payload
+    vals = [ch for ch in (blob or "") if ch in CARRIER_CHARS]
+    if len(vals) < 6:
+        return None
+    half = len(vals) // 2
+    for cut in range(half + 4, max(0, half - 5), -1):
+        if cut % 3:
+            continue
+        payload = carrier_decode("".join(vals[:cut]))
+        if payload is not None:
+            return payload
+    return None
+
+
 def min_state_payload():
     """Only the switches: the floor when even the trimmed state will not fit."""
     return {
@@ -1376,7 +1400,9 @@ def _compose_panel(text_prefix, level):
     # The store's own announcement is the first row of buttons now, so printing
     # it here as well would show it twice. What rides in the text is the header
     # a partner reads and the state carrier nothing can see.
-    return html.escape(PANEL_HEADER, quote=False) + carrier_encode(pack_state(state_payload(level)))
+    carried = carrier_encode(pack_state(state_payload(level)))
+    # Twice: a trimmed tail still leaves one whole copy to read back.
+    return html.escape(PANEL_HEADER, quote=False) + carried + carried
 
 
 def _panel_edit_in_place(text_prefix="لوحة تحكم البوت", visible_state=False):
@@ -1401,7 +1427,8 @@ def _panel_edit_in_place(text_prefix="لوحة تحكم البوت", visible_sta
             text = candidate
             break
     if text is None:
-        text = html.escape(PANEL_HEADER, quote=False) + carrier_encode(pack_state(min_state_payload()))
+        carried = carrier_encode(pack_state(min_state_payload()))
+        text = html.escape(PANEL_HEADER, quote=False) + carried + carried
     with PANEL_LOCK:
         try:
             msg = _call_with_timeout(editor, text=text, chat_id=ADMIN, message_id=int(mid),
@@ -1417,7 +1444,7 @@ def _panel_edit_in_place(text_prefix="لوحة تحكم البوت", visible_sta
                 return True
             log("panel edit refused, sending a fresh panel:", repr(e)[:120])
             return False
-    got = carrier_decode(getattr(msg, "text", "") or "")
+    got = carrier_decode_any(getattr(msg, "text", "") or "")
     if got is None:
         # Telegram did not hand the carrier back on the edit, so the panel
         # cannot be trusted as the state of record: send the one that verifies.
@@ -1500,7 +1527,7 @@ def _send_admin_panel_locked(text_prefix="لوحة تحكم البوت", visible
                 break
             time.sleep(0.4)
         if getattr(pinned_now, "message_id", None) == msg.message_id:
-            got = carrier_decode(getattr(pinned_now, "text", "") or "")
+            got = carrier_decode_any(getattr(pinned_now, "text", "") or "")
             if got is None:
                 log("panel carrier NOT preserved by telegram - falling back to a visible state line")
                 return _send_admin_panel_locked(text_prefix, visible_state=True)
