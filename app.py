@@ -2886,6 +2886,65 @@ CATEGORY_ITEMS = {
 CATEGORY_TITLE = dict(CATEGORIES)
 BACK_LABEL = "\U0001F3E0 \u0627\u0644\u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0631\u0626\u064a\u0633\u064a\u0629"
 
+# The pack pictures the site already shows. The customer sees his pack's
+# picture when he picks it, and the shop sees it under the order, so whoever
+# tops the order up knows the pack without reading the card.
+PACK_IMAGES = {
+    "RP50": "pack-rp-a22.jpg",        # Royale Pass A22, LV1-50
+    "RP100": "pack-rp-elite.jpg",     # Royale Pass LV1-100
+    "ELITE": "pack-rp-elite-plus.jpg",  # Royale Pass Plus
+    "PRIME": "pack-prime.jpg",        # Prime
+    "PRIME_PLUS": "pack-prime-plus.jpg",  # Prime Plus
+}
+_pack_bytes = {}
+_pack_lock = threading.Lock()
+
+
+def pack_image_bytes(pkg):
+    """The picture for this pack, read once and kept, or None if it has none."""
+    name = PACK_IMAGES.get(str(pkg or ""))
+    if not name:
+        return None
+    with _pack_lock:
+        got = _pack_bytes.get(name)
+    if got is not None:
+        return got or None
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+        with open(path, "rb") as f:
+            got = f.read()
+    except Exception as e:
+        rlog("pack picture unreadable", name, repr(e)[:100])
+        got = b""
+    with _pack_lock:
+        _pack_bytes[name] = got
+    return got or None
+
+
+def send_pack_photo_to_admin(pkg, order_id, reply_to=None):
+    """The pack's picture, right under the order card, threaded to it.
+
+    The card itself stays one message with the transfer screenshot as its photo;
+    this rides underneath so the pack is visible without reading a line.
+    """
+    data = pack_image_bytes(pkg)
+    if not data:
+        return None
+    caption = ("🎮 صورة الباقة: " + str(PRODUCT_LABEL.get(pkg, pkg))
+               + " — أوردر " + str(order_id))
+    if probe_capture("pack photo", caption):
+        return None
+    kw = {}
+    if reply_to:
+        kw["reply_to_message_id"] = reply_to
+        kw["allow_sending_without_reply"] = True
+    try:
+        return bot.send_photo(ADMIN, data, caption=caption, **kw)
+    except Exception as e:
+        rlog("pack photo failed", str(order_id), repr(e)[:120])
+        return None
+
+
 ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 
 wa_state = {}
@@ -5373,6 +5432,18 @@ def choose_package(wa_id, pkg, name=""):
             "اكتب ID اللاعب في ببجي.\n"
             "هتلاقيه في اللعبة: البروفايل ← ID"
         )
+        # His pack's own picture first: the store photo is the fallback for
+        # the packs that have no picture of their own.
+        pack_pic = pack_image_bytes(pkg)
+        if pack_pic is not None:
+            cid = tg_chat_id(wa_id)
+            if cid is not None and probe_capture("pack photo", caption):
+                return
+            try:
+                if cid is not None and bot.send_photo(cid, pack_pic, caption=caption) is not None:
+                    return
+            except Exception as e:
+                print("pack picture send failed", mask_text(e, 120))
         if send_photo_url(wa_id, PHOTO_URL, caption) is not None:
             return
     send_text(
@@ -5576,6 +5647,13 @@ def finish_order(wa_id, s, sender, name=""):
     # Keep the handle Telegram gave back for the photo. The bytes live only in
     # this process, so without this a restart leaves the order with no picture
     # to show - which is exactly how a card went out with no proof on it.
+    # The pack's picture goes under the card now, while the card is the last
+    # thing in the chat: the card keeps the transfer screenshot as its photo.
+    try:
+        send_pack_photo_to_admin(s["pkg"], order_id,
+                                 reply_to=getattr(sent, "message_id", None))
+    except Exception as e:
+        rlog("pack photo under the card failed", str(order_id), repr(e)[:120])
     proof_file = _photo_file_id(sent)
     if proof_file:
         s["proof_file"] = proof_file
@@ -6326,9 +6404,12 @@ def flow_probe():
     blocked = None
     prompt_step = None
     try:
+        pkg = (request.args.get("pkg") or "60UC").strip()
+        if pkg not in PRICE:
+            pkg = "60UC"
         new_session(uid, "probe")
         sess = get_session(uid, "probe")
-        sess.update({"pkg": "60UC", "pubg": "51433656281", "id_confirmed": True,
+        sess.update({"pkg": pkg, "pubg": "51433656281", "id_confirmed": True,
                      "method": "cash", "step": "confirm_sender"})
         sess.pop("sender_pending", None)
         # 1. the skip he found: confirm the number with nothing to confirm.
@@ -6531,6 +6612,27 @@ def card_probe():
         markup = types.InlineKeyboardMarkup()
         markup.add(btn("✅ تم الشحن", "d:" + code), btn("❌ رفض", "r:" + code))
     markup = copy_number_buttons(markup, rec.get("playerId"), rec.get("walletNumber"))
+    if (request.args.get("pack") or "") == "1":
+        # The whole shape of an order on the phone: the card as the transfer
+        # screenshot's caption, then the pack's picture under it. Marked as a
+        # test, so nothing here can be mistaken for a real order.
+        pkg = (request.args.get("pkg") or "RP100").strip()
+        rec2 = dict(rec)
+        rec2["packageTitle"] = PRODUCT_LABEL.get(pkg, pkg)
+        rec2["price"] = PRICE.get(pkg, rec.get("price"))
+        card = site_order_card_admin(code, rec2)
+        try:
+            msg = _send_admin_photo(prefix + card, TINY_JPEG, "image/jpeg", markup,
+                                    order_id=code)
+        except Exception as e:
+            return {"ok": False, "error": repr(e)[:160]}, 500
+        pic = send_pack_photo_to_admin(pkg, code,
+                                       reply_to=getattr(msg, "message_id", None))
+        return {"ok": msg is not None, "kind": "pack", "code": code, "pkg": pkg,
+                "mid": getattr(msg, "message_id", None),
+                "pack_mid": getattr(pic, "message_id", None),
+                "card": prefix + card,
+                "pack_caption": getattr(pic, "caption", None)}
     if (request.args.get("photo") or "") == "1":
         # The same card sent the way an order with a transfer photo goes out:
         # as a caption on _send_admin_photo. Telegram echoes the caption with
