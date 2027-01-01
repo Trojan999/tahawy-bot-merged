@@ -635,47 +635,24 @@ def customers_load():
     fid = customers_doc.get("file_id")
     if not fid:
         return False
-    try:
-        f = _call_with_timeout(bot.get_file, fid)
-        path = getattr(f, "file_path", None)
-        if not path:
-            log("customers load: no file path")
-            return False
-        r = requests.get("https://api.telegram.org/file/bot" + TOKEN + "/" + path, timeout=20)
-        if r.status_code >= 300:
-            log("customers download failed", r.status_code)
-            return False
-        ok = customers_apply(json.loads(r.content.decode("utf-8")))
-        log("customers loaded:", len(customers))
-        return ok
-    except Exception as e:
-        log("customers load failed", repr(e)[:120])
-        return False
-
-
-def customers_cleanup_old():
-    """Delete the directory file this bot used to leave in the admin chat.
-
-    Runs after the list has been read back into memory, so removing the file
-    cannot lose anything. The pointer is cleared and the panel is rewritten in
-    place, so the next restart does not look for it again.
-    """
-    mid = customers_doc.get("msg_id")
-    if not mid:
-        return False
-    try:
-        bot.delete_message(ADMIN, mid)
-        log("customers file removed from the admin chat")
-    except Exception as e:
-        log("customers file delete failed", repr(e)[:120])
-        return False
-    customers_doc["msg_id"] = None
-    customers_doc["file_id"] = None
-    try:
-        save_state_now()
-    except Exception as e:
-        log("customers pointer clear failed", repr(e)[:100])
-    return True
+    for attempt in range(1, 4):
+        try:
+            f = _call_with_timeout(bot.get_file, fid)
+            path = getattr(f, "file_path", None)
+            if not path:
+                log("customers load: no file path")
+                return False
+            r = requests.get("https://api.telegram.org/file/bot" + TOKEN + "/" + path, timeout=20)
+            if r.status_code >= 300:
+                log("customers download failed", r.status_code)
+            else:
+                ok = customers_apply(json.loads(r.content.decode("utf-8")))
+                log("customers loaded:", len(customers))
+                return ok
+        except Exception as e:
+            log("customers load failed attempt", str(attempt) + "/3", repr(e)[:120])
+        time.sleep(3)
+    return False
 
 
 def customers_remember(wa_id, pid=None, sender=None):
@@ -7328,10 +7305,9 @@ def startup_panel_cleanup():
             customers_load()
         except Exception as e:
             rlog("customer memory load crashed:", repr(e)[:160])
-        try:
-            customers_cleanup_old()
-        except Exception as e:
-            rlog("customer file cleanup crashed:", repr(e)[:160])
+        # The document is the archive now, not a leftover: it is never deleted
+        # at boot. Deleting it after a failed download is how a directory is
+        # lost for good.
     elif status == "no_pin":
         rlog("startup state recovery: no pinned panel yet - running on defaults, nothing was overwritten")
     elif status == "no_state_line":
