@@ -1759,6 +1759,9 @@ def htel(value):
     # WhatsApp, anything else opens the shop's own bot.
     if len(digits) == 11 and digits.startswith("01"):
         href = "https://wa.me/20" + digits[1:]
+    elif len(digits) == 12 and digits.startswith("20"):
+        # Already in international form: 201210111960 is the same wallet.
+        href = "https://wa.me/" + digits
     else:
         href = SHOP_LINK
     return '<a href="' + html.escape(href, quote=True) + '">' + hcode(text) + "</a>"
@@ -2048,7 +2051,13 @@ def order_cmd(m):
             m2.add(types.InlineKeyboardButton(label, callback_data=cb))
         bot.send_message(ADMIN, text, reply_markup=m2)
         return
-    bot.send_message(ADMIN, text)
+    # The card's numbers are links: the message is parsed as HTML, and if
+    # Telegram refuses the markup the same card goes out as plain text.
+    try:
+        bot.send_message(ADMIN, text, parse_mode="HTML")
+    except Exception as e:
+        log("order answer html refused", mask_text(e, 120))
+        bot.send_message(ADMIN, strip_tags(text))
 
 
 @bot.message_handler(commands=['disk'])
@@ -2222,7 +2231,11 @@ def all_cb(c):
             return
         with orders_lock:
             rec = dict(orders.get(oid) or {})
-        bot.send_message(cid, bot_order_card(oid, rec) if rec else ("مفيش طلب بالرقم " + oid + " في السجل."))
+        if rec:
+            _send_card_html(cid, bot_order_card(oid, rec), None,
+                            order_card_markup(oid), order_id=oid)
+        else:
+            bot.send_message(cid, "مفيش طلب بالرقم " + oid + " في السجل.")
         return
     if d.startswith("sth:") and uid == ADMIN:
         # the take button on a site order's alert: the alerts stop and the name
@@ -2473,7 +2486,8 @@ def all_cb(c):
                 set_order_status(order_id, "no")
                 clear_pending_order(order_id)
                 send_buttons(wa_id, TG_REJECT_TEXT if is_tg(wa_id) else REJECT_TEXT)
-                bot.send_message(ADMIN, f"❌ تم الرفض — {order_id}")
+                bot.send_message(ADMIN, admin_reject_notice(order_id),
+                                 parse_mode="HTML")
                 send_admin_panel(f"❌ تم رفض طلب واتساب — {order_id}")
                 try:
                     forget_card(order_id)
@@ -2682,12 +2696,18 @@ def txt_h(m):
     if st == "support":
         nm = data[uid].get("name", "-")
         un = data[uid].get("user", "-")
-        t = "🛟 شكوى جديدة 🛟\n👤 الاسم: " + str(nm) + "\n🆔 اليوزر: @" + str(un) + "\n🔢 الايدي: " + str(uid) + "\n📱 رقمي: " + MYNUM + "\n💬 الشكوى: " + m.text
+        t = ("🛟 شكوى جديدة 🛟\n👤 الاسم: " + hesc(nm) + "\n🆔 اليوزر: @" + hesc(un)
+             + "\n🔢 الايدي: " + htel(uid) + "\n📱 رقمي: " + htel(MYNUM)
+             + "\n💬 الشكوى: " + hesc(m.text or ""))
         m2 = types.InlineKeyboardMarkup()
         m2.add(btn("✍️ رد", "admin_reply_" + str(uid)))
         m2.add(btn("✅ تم حل المشكلة", "admin_solved_" + str(uid)))
         m2.add(btn("🔒 انهاء المحادثة", "admin_end_" + str(uid)))
-        bot.send_message(ADMIN, t, reply_markup=m2)
+        try:
+            bot.send_message(ADMIN, t, reply_markup=m2, parse_mode="HTML")
+        except Exception as e:
+            log("legacy complaint html failed", mask_text(e, 120))
+            bot.send_message(ADMIN, strip_tags(t), reply_markup=m2)
         # مفيش رسالة /reply ولا اكتب ردك هنا - اللوحة هي اخر رسالة
         m3 = types.InlineKeyboardMarkup()
         m3.add(btn("🛟 لمزيد من الشكاوي", "more_support"))
@@ -3286,8 +3306,12 @@ def take_refund_photo(file_id):
     return job
 
 
-def waiting_text():
-    """Who is waiting, oldest first, his turn on top - the same on both channels."""
+def waiting_text(links=False):
+    """Who is waiting, oldest first, his turn on top - the same on both channels.
+
+    `links` is for the Telegram panel, which parses HTML; the owner's WhatsApp
+    copy stays plain text so no tag can ever reach a customer's screen.
+    """
     q = pending_queue()
     if not q:
         return "مفيش طلبات في الانتظار ✅"
@@ -3303,13 +3327,14 @@ def waiting_text():
         if p.get("since"):
             waited = " — مستني " + order_wait_text(time.time() - p["since"])
         turn = "  👈 اللي عليه الدور" if i == 1 else ""
-        out.append(str(i) + ". " + str(oid) + " — " + str(pkg) + waited + turn)
+        num = htel if links else hcode
+        out.append(str(i) + ". " + num(oid) + " — " + str(pkg) + waited + turn)
     return "\n".join(out)[:4096]
 
 
 def send_waiting_list():
     """The waiting count as a button: who is waiting, oldest first, his turn on top."""
-    bot.send_message(ADMIN, waiting_text())
+    bot.send_message(ADMIN, waiting_text(links=True), parse_mode="HTML")
 
 
 # His own WhatsApp number is the shop, not a customer. Two words there give him
@@ -4244,16 +4269,24 @@ def clock_ar(dt=None):
     return str(hour) + ":" + str(dt.minute).zfill(2) + (" ص" if dt.hour < 12 else " م")
 
 
+def admin_reject_notice(order_id):
+    """The one line the shop gets when he rejects an order."""
+    return "❌ تم الرفض — " + htel(order_id)
+
+
 def delivery_confirmation_text(order_id):
     with orders_lock:
         rec = dict(orders.get(order_id) or {})
     pkg = str(rec.get("pkg") or "-")
     pid = str(rec.get("pubg") or "-")
+    # The customer's channel decides: a Telegram message is parsed as HTML and
+    # draws the links, a WhatsApp message is plain text and would print the tags.
+    num = htel if is_tg(rec.get("key")) else hcode
     return (
         "✅ تم شحن طلبك\n"
-        "🆔 الطلب: " + htel(order_id) + "\n"
+        "🆔 الطلب: " + num(order_id) + "\n"
         "🎮 الباقة: " + hcode(PRODUCT_LABEL.get(pkg, pkg)) + "\n"
-        "🔢 ID اللاعب: " + htel(pid) + "\n"
+        "🔢 ID اللاعب: " + num(pid) + "\n"
         "🕒 وقت التسليم: " + clock_ar() + "\n\n"
         "لو ناقصك أي حاجة ابعتلنا هنا."
     )
@@ -5782,11 +5815,11 @@ def handle_text(wa_id, text, name=""):
     if s["step"] == "support":
         s["step"] = "done"
         send_buttons(wa_id, "✅ وصلتنا شكوتك وهنراجعها ونرد عليك في أسرع وقت 🙏")
-        notify_admin(
+        send_admin_html(
             "🛟 شكوى جديدة (واتساب)\n"
-            f"💬 رقم الواتساب: {wa_id}\n"
-            f"👤 الاسم: {s.get('name') or '-'}\n\n"
-            f"{t[:900]}"
+            "💬 رقم الواتساب: " + htel(wa_id) + "\n"
+            "👤 الاسم: " + hesc(s.get('name') or '-') + "\n\n"
+            + hesc(t[:900])
         )
         # No redraw after the complaint for the same reason: it would bury it.
         return
@@ -6381,6 +6414,57 @@ def order_probe():
         return {"ok": False, "error": repr(e)[:160]}, 500
     return {"ok": True, "q": q, "text": text,
             "buttons": [b[0] for b in (buttons or [])]}
+
+
+@app.get("/cards-probe")
+def cards_probe():
+    """Every card the shop or the customer can receive, built by its own function.
+
+    Guarded like the other probes. Nothing is sent: each line here is the text
+    the real builder produces on this running process, so a card that still
+    prints a bare number is visible without waiting for an order.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"cards-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    code = (request.args.get("code") or "").strip()
+    pkg = (request.args.get("pkg") or "RP100").strip()
+    if pkg not in PRICE:
+        pkg = "RP100"
+    with orders_lock:
+        rec = dict(orders.get(code) or {}) if code else {}
+    if not rec:
+        code = code or "T-CARDS"
+        rec = {"status": "open", "pkg": pkg, "pubg": "570980785",
+               "pname": "Thepulgwalk", "amount": PRICE[pkg],
+               "ts": time.strftime("%H:%M"), "key": "tg:9253405832",
+               "paid_at": int(time.time()), "walletNumber": "01012345678"}
+    out = {"ok": True, "code": code, "pkg": pkg}
+    try:
+        out["order_card_bot"] = bot_order_card(code, rec)
+        out["order_card_site"] = site_order_card_admin(code, bot_record_as_site(code, rec))
+        out["reminder"] = nudge_card_text(code, 5, card_text_from_record(code, rec), False)
+        out["delivery_telegram"] = delivery_confirmation_text(code)
+        out["waiting_telegram"] = waiting_text(links=True)
+        out["waiting_plain_owner"] = waiting_text()
+        out["complaint"] = complaint_card("T-REF", "201204030139", "سامح", code,
+                                          "570980785", "مشكلة تجريبية")
+        out["reject"] = admin_reject_notice(code)
+        out["take_stamp"] = "🤝 استلمها: " + hesc("سامح") + " — " + hesc(clock_ar())
+        tmp = "T-WA" + str(int(time.time()) % 10000)
+        with orders_lock:
+            orders[tmp] = {"status": "ok", "pkg": pkg, "pubg": "570980785",
+                           "key": "201204030139"}
+        try:
+            out["delivery_whatsapp"] = delivery_confirmation_text(tmp)
+        finally:
+            with orders_lock:
+                orders.pop(tmp, None)
+    except Exception as e:
+        return {"ok": False, "error": repr(e)[:200]}, 500
+    return out
 
 
 @app.get("/flow-probe")
@@ -7216,20 +7300,29 @@ def sup_closed_line():
     return "⏳ إحنا مشغولين دلوقتي وراجعين بعد شوية."
 
 
-def sup_admin(text, photo=None):
-    """Post one card into the admin chat, the same chat the orders land in."""
+def send_admin_html(text, photo=None):
+    """A card into the admin chat with its links drawn, plain if HTML is refused."""
     sent = None
     if photo:
         try:
-            sent = bot.send_photo(ADMIN, photo, caption=text[:1024])
+            sent = bot.send_photo(ADMIN, photo, caption=text[:1024], parse_mode="HTML")
         except Exception as e:
-            log("support card photo failed", mask_text(e, 120))
+            log("admin card photo (html) failed", mask_text(e, 120))
     if sent is None:
         try:
-            sent = bot.send_message(ADMIN, text[:4096])
+            return bot.send_message(ADMIN, text[:4096], parse_mode="HTML")
         except Exception as e:
-            log("support card failed", mask_text(e, 160))
+            log("admin card html refused, sending plain", mask_text(e, 160))
+            try:
+                return bot.send_message(ADMIN, strip_tags(text)[:4096])
+            except Exception as e2:
+                log("support card failed", mask_text(e2, 160))
     return sent
+
+
+def sup_admin(text, photo=None):
+    """Post one card into the admin chat, the same chat the orders land in."""
+    return send_admin_html(text, photo)
 
 
 SUP_WELCOME = ("أهلاً بيك في دعم TAHAWY STORE 🛟\n\nاختار تحب تعمل إيه:")
@@ -7379,21 +7472,8 @@ def sup_ask_order(wa_id, s):
 
 def sup_finish_complaint(wa_id, s, desc, photo=None):
     ref = sup_ref()
-    card = [
-        "🛟 شكوى جديدة (واتساب الدعم)",
-        "🔖 المرجع: " + ref,
-        "📱 العميل: " + str(wa_id),
-        "👤 الاسم: " + str(s.get("name") or "-"),
-        "🧾 الأوردر: " + str(s.get("order_code") or "-"),
-        "🎮 ID اللاعب: " + str(s.get("pubg") or "-"),
-        "🕒 " + sup_clock(),
-    ]
-    if s.get("closed"):
-        card.append("⏰ وصلت والشغل مقفول — تتشاف أول ما نفتح")
-    card.append("")
-    card.append("📝 المشكلة:")
-    card.append(desc[:1200])
-    sup_admin("\n".join(card), photo=photo)
+    sup_admin(complaint_card(ref, wa_id, s.get("name"), s.get("order_code"),
+                             s.get("pubg"), desc, s.get("closed")), photo=photo)
     s["step"] = "menu"
     lead = ""
     if s.get("closed"):
@@ -7402,20 +7482,40 @@ def sup_finish_complaint(wa_id, s, desc, photo=None):
     sup_buttons(wa_id, lead, SUP_BUTTONS)
 
 
+def complaint_card(ref, wa_id, name, order_code, pubg, desc, closed=None):
+    """One complaint as the shop reads it: the numbers are links, the words are
+    the customer's own and are escaped so nothing in them can break the card."""
+    card = [
+        "🛟 شكوى جديدة (واتساب الدعم)",
+        "🔖 المرجع: " + ref,
+        "📱 العميل: " + htel(wa_id),
+        "👤 الاسم: " + hesc(name or "-"),
+        "🧾 الأوردر: " + htel(order_code or "-"),
+        "🎮 ID اللاعب: " + htel(pubg or "-"),
+        "🕒 " + sup_clock(),
+    ]
+    if closed:
+        card.append("⏰ وصلت والشغل مقفول — تتشاف أول ما نفتح")
+    card.append("")
+    card.append("📝 المشكلة:")
+    card.append(hesc(desc[:1200]))
+    return "\n".join(card)
+
+
 def sup_finish_suggest(wa_id, s, text):
     ref = sup_ref()
     card = [
         "💡 اقتراح جديد (واتساب الدعم)",
         "🔖 المرجع: " + ref,
-        "📱 العميل: " + str(wa_id),
-        "👤 الاسم: " + str(s.get("name") or "-"),
+        "📱 العميل: " + htel(wa_id),
+        "👤 الاسم: " + hesc(s.get("name") or "-"),
         "🕒 " + sup_clock(),
     ]
     if s.get("closed"):
         card.append("⏰ وصل والشغل مقفول — يتشاف أول ما نفتح")
     card.append("")
     card.append("📝 الاقتراح:")
-    card.append(text[:1200])
+    card.append(hesc(text[:1200]))
     sup_admin("\n".join(card))
     s["step"] = "menu"
     lead = ""
