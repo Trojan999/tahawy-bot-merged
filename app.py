@@ -2639,12 +2639,17 @@ def txt_h(m):
         # Two words, and only on a reply: the bot cannot read chat history, so
         # a message he points at is the only message it can name or remove.
         words = text_now.split()
+        # «مسح@» is the word he uses; the earlier two keep working.
+        DEL_WORDS = ("مسح@", "امسح", "احذف")
         ALL_WORDS = ("all", "الكل", "كل")
-        all_flag = (len(words) == 2 and words[0] in ("امسح", "احذف")
-                    and words[1].strip().lower() in ALL_WORDS)
-        num_flag = (len(words) == 2 and words[0] in ("امسح", "احذف")
+        # «مسح@» alone is the whole command: everything the bot can still
+        # delete. The numbered and «all» forms stay, unadvertised.
+        all_flag = (text_now == "مسح@" or
+                    (len(words) == 2 and words[0] in DEL_WORDS
+                     and words[1].strip().lower() in ALL_WORDS))
+        num_flag = (len(words) == 2 and words[0] in DEL_WORDS
                     and digits(words[1]).strip().isdigit())
-        if m.reply_to_message is not None and (text_now in ("امسح", "احذف", "/id")
+        if m.reply_to_message is not None and (text_now in DEL_WORDS + ("/id",)
                                                or all_flag or num_flag):
             target = getattr(m.reply_to_message, "message_id", None)
             if text_now == "/id":
