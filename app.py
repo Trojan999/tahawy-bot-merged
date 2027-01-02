@@ -201,11 +201,20 @@ def save_bot_state():
         print("bot state save failed", e)
 
 
+# Whether the switches came off the disk. When they did not, the process must
+# not sit on a compiled default: manual is the only safe place to stand.
+STATE_FROM_FILE = {"ok": False}
+
+
 def load_bot_state():
     try:
         with open(BOT_STATE_FILE, "r") as f:
             d = json.load(f)
-    except Exception:
+    except Exception as e:
+        # No usable file: the store runs manual until the panel is read. A bot
+        # that opens itself is worse than one that waits for a tap.
+        state["auto_mode"] = False
+        print("bot state file unreadable (" + repr(e)[:80] + ") - running MANUAL until the panel is read")
         return
     try:
         if "auto_mode" in d:
@@ -224,9 +233,12 @@ def load_bot_state():
                     counter["n"] = max(int(counter.get("n", 0)), int(d["order_counter"]))
             except NameError:
                 globals().setdefault("_PENDING_COUNTER", int(d["order_counter"]))
+        STATE_FROM_FILE["ok"] = "auto_mode" in d
         print("bot state loaded", state["auto_mode"], state["bot_enabled"], state["maintenance_until"])
     except Exception as e:
-        print("bot state load failed", e)
+        state["auto_mode"] = False
+        STATE_FROM_FILE["ok"] = False
+        print("bot state load failed", e, "- running MANUAL until the panel is read")
 
 
 STATE_PREFIX = "state:"
@@ -251,7 +263,8 @@ def probe_capture(kind, body):
 
 WA_SESSION_FIELDS = ("step", "name", "pkg", "pubg", "pubg_pending", "id_confirmed",
                      "amount", "amount_ok", "sender", "sender_pending", "proof_type",
-                     "proof_media_id", "order_id", "ocr_amount", "ocr_package", "ts")
+                     "proof_media_id", "order_id", "ocr_amount", "ocr_package", "ts",
+                     "abandon_sent")
 WA_SESSION_PERSIST_MAX = 5
 WA_SESSION_IDLE_STEPS = ("menu", "done", "closed")
 # A customer on WhatsApp puts the phone down and comes back. Within this window
@@ -1707,7 +1720,8 @@ def start(m):
         send_closed_to_customer(m.chat.id)
         return
     if TG_ENGINE:
-        return tg_engine_update(m.chat.id, "text", "/start", m.from_user.first_name or "")
+        return tg_engine_update(m.chat.id, "text", "/start", m.from_user.first_name or "",
+                                username=m.from_user.username or "")
     data[uid] = {}
     data[uid]["name"] = m.from_user.first_name
     data[uid]["user"] = m.from_user.username
@@ -2264,7 +2278,8 @@ def all_cb(c):
         return
     bot.answer_callback_query(c.id)
     if TG_ENGINE and uid != ADMIN and not d.startswith("adm_"):
-        return tg_engine_update(cid, "button", d, c.from_user.first_name or "")
+        return tg_engine_update(cid, "button", d, c.from_user.first_name or "",
+                                username=getattr(c.from_user, "username", "") or "")
     if d.startswith("adm_"):
         if uid != ADMIN:
             return
@@ -2310,23 +2325,27 @@ def all_cb(c):
             state["auto_mode"] = True
             state["bot_enabled"] = True
             state["maintenance_until"] = None
+            save_bot_state()
             send_admin_panel("تم تفعيل الوضع الاوتوماتيكي 🟢")
             return
         if d == "adm_auto_off":
             state["auto_mode"] = False
             state["bot_enabled"] = True
             state["maintenance_until"] = None
+            save_bot_state()
             send_admin_panel("تم إيقاف الوضع الاوتوماتيكي 🟣 - يعمل 24 ساعة")
             return
         if d == "adm_bot_on":
             state["bot_enabled"] = True
             state["auto_mode"] = False
             state["maintenance_until"] = None
+            save_bot_state()
             send_admin_panel("تم تشغيل البوت يدوي 🟣 - يعمل 24 ساعة")
             return
         if d == "adm_bot_off":
             state["bot_enabled"] = False
             state["maintenance_until"] = None
+            save_bot_state()
             send_admin_panel("تم إيقاف البوت نهائي 🔴")
             return
     if d.startswith("wa:"):
@@ -2629,7 +2648,8 @@ def txt_h(m):
             send_admin_panel("لوحة تحكم البوت")
         return
     if TG_ENGINE and uid != ADMIN:
-        return tg_engine_update(m.chat.id, "text", m.text or "", m.from_user.first_name or "")
+        return tg_engine_update(m.chat.id, "text", m.text or "", m.from_user.first_name or "",
+                            username=m.from_user.username or "")
     if uid == ADMIN:
         # Two words, and only on a reply: the bot cannot read chat history, so
         # a message he points at is the only message it can name or remove.
@@ -2800,7 +2820,8 @@ def ph_h(m):
             return
     if TG_ENGINE and uid != ADMIN:
         return tg_engine_update(m.chat.id, "image", m.photo[-1].file_id,
-                                m.from_user.first_name or "", m.caption or "")
+                                m.from_user.first_name or "", m.caption or "",
+                                username=m.from_user.username or "")
     if uid not in data: return
     st = data[uid].get("step")
     d = data[uid]
@@ -4327,6 +4348,101 @@ def quiet_alert_loop():
             print("quiet alert loop error", mask_text(e))
 
 
+ABANDON_IDLE_MIN = 10
+
+
+def abandoned_text(key, sess):
+    """One unfinished attempt, in the shop's terms.
+
+    It is not an order and it says so in the first line: nothing here reaches
+    the queue, and nothing is counted as one.
+    """
+    pkg = str(sess.get("pkg") or "")
+    lines = ["⚠️ محاولة شحن لم تكتمل",
+             "🕒 " + clock_ar()]
+    if is_tg(key):
+        person = {}
+        try:
+            person = tg_people.get(int(tg_chat_id(key) or 0)) or {}
+        except Exception:
+            person = {}
+        name = str(person.get("name") or sess.get("name") or "").strip()
+        uname = str(person.get("username") or "").strip()
+        lines.append("👤 الاسم: " + (hcode(name) if name else "-"))
+        if uname:
+            lines.append("💬 اليوزر: @" + hcode(uname))
+        else:
+            lines.append("🆔 حسابه: " + hcode(tg_chat_id(key) or key))
+    else:
+        lines.append("👤 الاسم: " + hcode(str(sess.get("name") or "-")))
+        lines.append("📱 الرقم: " + htel(local_phone(key) or key))
+    if pkg:
+        lines.append("🎮 الباقة: " + hcode(PRODUCT_LABEL.get(pkg, pkg)))
+        if pkg in PRICE:
+            lines.append("💰 السعر: " + hcode(PRICE[pkg]) + " جنيه")
+    if sess.get("pubg"):
+        lines.append("🔢 ID اللاعب: " + htel(sess.get("pubg")))
+    if sess.get("sender") or sess.get("sender_pending"):
+        lines.append("📱 المحوّل من: " + htel(sess.get("sender") or sess.get("sender_pending")))
+    waited = ""
+    try:
+        waited = order_wait_text(time.time() - float(sess.get("ts") or time.time()))
+    except Exception:
+        waited = ""
+    lines.append("⏳ آخر حركة: من " + hesc(waited or "شوية"))
+    return "\n".join(lines)
+
+
+def tick_abandoned(now=None):
+    """One card per unfinished attempt, ten minutes after the last move.
+
+    A session that never chose a package is not an attempt and sends nothing; a
+    session that finished has an order and sends nothing; a session that has
+    been sitting longer than the resume window is dropped without a card,
+    because it will start fresh on its own.
+    """
+    now = time.time() if now is None else now
+    due = []
+    with wa_state_lock:
+        for key, sess in list(wa_state.items()):
+            if not sess or sess.get("abandon_sent"):
+                continue
+            step = sess.get("step")
+            if not step or step in WA_SESSION_IDLE_STEPS:
+                continue
+            if not sess.get("pkg") or sess.get("order_id"):
+                continue
+            try:
+                ts = float(sess.get("ts") or 0)
+            except (TypeError, ValueError):
+                ts = 0
+            if not ts:
+                continue
+            age = now - ts
+            if age < ABANDON_IDLE_MIN * 60:
+                continue
+            if age > WA_SESSION_TTL_MIN * 60:
+                # Dead conversation: it will not be resumed, so there is
+                # nothing worth telling him.
+                sess["abandon_sent"] = True
+                continue
+            due.append((key, dict(sess)))
+    sent = 0
+    for key, sess in due:
+        try:
+            send_admin_html(abandoned_text(key, sess))
+            sent += 1
+        except Exception as e:
+            rlog("unfinished attempt card failed", mask(key), repr(e)[:120])
+        with wa_state_lock:
+            cur = wa_state.get(key)
+            if cur is not None:
+                cur["abandon_sent"] = True
+    if sent:
+        rlog("unfinished attempts reported:", sent)
+    return sent
+
+
 def reminder_loop():
     # threading.Event().wait rather than time.sleep: a test that stubs sleep
     # must not turn this into a busy loop.
@@ -4337,6 +4453,10 @@ def reminder_loop():
             tick_reminders()
         except Exception as e:
             print("reminder loop error", mask_text(e))
+        try:
+            tick_abandoned()
+        except Exception as e:
+            print("unfinished attempt loop error", mask_text(e))
 wa_orders_lock = threading.Lock()
 
 SUPPORT_LINK = "https://wa.me/201210111960"
@@ -6052,8 +6172,30 @@ def _session_guard(wa_id):
 TG_ENGINE = os.environ.get("TG_ENGINE", "0").strip() == "1"
 
 
-def tg_engine_update(chat_id, kind, payload, name="", caption=""):
+# What Telegram tells us about the person on the other end, kept for the
+# unfinished-attempt card: the engine only carries the first name.
+tg_people = {}
+tg_people_lock = threading.Lock()
+
+
+def tg_person(chat_id, name="", username=""):
+    try:
+        cid = int(chat_id)
+    except (TypeError, ValueError):
+        return {}
+    with tg_people_lock:
+        rec = tg_people.setdefault(cid, {})
+        if name:
+            rec["name"] = str(name).strip()[:64]
+        if username:
+            rec["username"] = str(username).strip()[:64]
+        rec["at"] = int(time.time())
+        return dict(rec)
+
+
+def tg_engine_update(chat_id, kind, payload, name="", caption="", username=""):
     """Route one Telegram customer update into the conversation engine."""
+    tg_person(chat_id, name, username)
     if kind == "image" and caption:
         cap = digits(caption).strip().replace(" ", "")
         sess = wa_state.get(TG_PREFIX + str(chat_id)) or {}
@@ -6536,6 +6678,52 @@ def order_probe():
         return {"ok": False, "error": repr(e)[:160]}, 500
     return {"ok": True, "q": q, "text": text,
             "buttons": [b[0] for b in (buttons or [])]}
+
+
+# The probe that proves the unfinished-attempt card on the live service answers
+# only until this moment, then it is dead: a URL that can write into the shop's
+# chat must not stay live once the morning check is done.
+ABANDON_PROBE_UNTIL = datetime(2027, 1, 2, 9, 30, tzinfo=CAIRO_TZ)
+
+
+@app.get("/abandon-probe")
+def abandon_probe():
+    """Force one unfinished-attempt card, for real, into the admin chat.
+
+    Guarded like the other probes. It plants a session that has been idle past
+    the threshold and lets the real tick send the card, so what lands in the
+    chat is exactly what a customer's abandoned attempt produces - with a name
+    and id that say "probe" so it cannot be mistaken for a customer.
+    """
+    if not WA_APP_SECRET:
+        return {"ok": False, "error": "no secret"}, 403
+    want = hmac.new(WA_APP_SECRET.encode(), b"abandon-probe", hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(request.args.get("k", ""), want):
+        return {"ok": False, "error": "forbidden"}, 403
+    if now_cairo() >= ABANDON_PROBE_UNTIL:
+        return {"ok": False, "error": "disabled"}, 403
+    pkg = (request.args.get("pkg") or "660UC").strip()
+    if pkg not in PRICE:
+        pkg = "660UC"
+    uid = "tg:" + str(999000000 + int(time.time()) % 1000)
+    cid = tg_chat_id(uid)
+    tg_person(cid, "probe", "probe_test")
+    with wa_state_lock:
+        wa_state[uid] = {"step": "confirm_sender", "pkg": pkg,
+                         "pubg": "570980785", "sender_pending": "01012345678",
+                         "name": "probe",
+                         "ts": time.time() - (ABANDON_IDLE_MIN + 1) * 60}
+    try:
+        sent = tick_abandoned()
+        card = abandoned_text(uid, wa_state.get(uid) or {})
+    finally:
+        with wa_state_lock:
+            wa_state.pop(uid, None)
+        try:
+            tg_people.pop(int(cid or 0), None)
+        except Exception:
+            pass
+    return {"ok": True, "sent": sent, "key": uid, "card": card}
 
 
 @app.get("/section-probe")
@@ -7341,6 +7529,27 @@ def set_recovery(status):
     rlog("startup recovery status:", status)
 
 
+def boot_state_fallback(status):
+    """What the process runs on when the panel could not be read.
+
+    The panel is the record; the disk copy is the last thing it said. When the
+    panel is unreadable the disk copy stands, and when there is no disk copy the
+    store runs manual. Either way it is said out loud, because the one outcome
+    that must never happen quietly is the store opening itself.
+    """
+    if STATE_FROM_FILE.get("ok"):
+        rlog("state recovery FAILED (" + str(status) + ") - keeping the last state from disk:",
+             "auto_mode", state["auto_mode"], "bot_enabled", state["bot_enabled"])
+    else:
+        state["auto_mode"] = False
+        rlog("state recovery FAILED (" + str(status) + ") and no readable state file -",
+             "running MANUAL until the panel is readable again")
+    try:
+        save_bot_state()
+    except Exception as e:
+        rlog("boot state save failed", repr(e)[:120])
+
+
 def startup_panel_cleanup():
     rlog("startup recovery thread started")
     rlog("test-number exemption:", "off" if not WA_TEST_NUMBERS else "on for %d number(s)" % len(WA_TEST_NUMBERS))
@@ -7369,6 +7578,10 @@ def startup_panel_cleanup():
     if status == "recovered":
         rlog("startup state recovery: OK - panel state applied")
         try:
+            save_bot_state()
+        except Exception as e:
+            rlog("boot state save after recovery failed", repr(e)[:120])
+        try:
             customers_load()
         except Exception as e:
             rlog("customer memory load crashed:", repr(e)[:160])
@@ -7376,12 +7589,11 @@ def startup_panel_cleanup():
         # at boot. Deleting it after a failed download is how a directory is
         # lost for good.
     elif status == "no_pin":
-        rlog("startup state recovery: no pinned panel yet - running on defaults, nothing was overwritten")
+        boot_state_fallback(status)
     elif status == "no_state_line":
-        rlog("startup state recovery: pinned panel has no state line yet - running on defaults until the first panel redraw")
+        boot_state_fallback(status)
     else:
-        rlog("startup state recovery GAVE UP after", RECOVERY_ATTEMPTS,
-             "attempts - running on defaults; the pinned panel was NOT read and the next panel redraw will overwrite its state line")
+        boot_state_fallback(status)
     # The counter is settled before the first order of this process can be
     # created: a number must never repeat one already printed.
     try:
